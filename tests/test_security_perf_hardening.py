@@ -243,7 +243,8 @@ def test_default_docker_broker_mounts_a_socket_from_a_private_directory(
         socket_path = broker.unix_socket_path
         assert socket_path is not None
         assert stat.S_ISSOCK(socket_path.stat().st_mode)
-        assert stat.S_IMODE(socket_path.stat().st_mode) == 0o666
+        socket_stat = socket_path.stat()
+        assert stat.S_IMODE(socket_stat.st_mode) == 0o660
         assert stat.S_IMODE(socket_path.parent.stat().st_mode) == 0o700
 
         env: dict[str, str] = {}
@@ -258,6 +259,7 @@ def test_default_docker_broker_mounts_a_socket_from_a_private_directory(
         assert f"{socket_path.resolve()}:/run/mcp-code/bridge.sock:ro" in cmd
         assert cmd[cmd.index("--network") + 1] == "none"
         assert cmd[cmd.index("--user") + 1] == "65534:65534"
+        assert cmd[cmd.index("--group-add") + 1] == str(socket_stat.st_gid)
         assert env["MCP_CODE_BRIDGE_URL"] == "unix:///run/mcp-code/bridge.sock"
 
         explicit_socket = socket_path.with_name("explicit.sock")

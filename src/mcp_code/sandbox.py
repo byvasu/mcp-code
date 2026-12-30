@@ -313,6 +313,9 @@ class DockerSandbox(BaseSandbox):
 
         if use_unix and broker.unix_socket_path is not None:
             container_sock = "/run/mcp-code/bridge.sock"
+            socket_gid = broker._mounted_socket_gid
+            if socket_gid is not None:
+                cmd.extend(["--group-add", str(socket_gid)])
             cmd.extend(["-v", f"{broker.unix_socket_path.resolve()}:{container_sock}:ro"])
             env.update(broker.sandbox_env(run_id=run_id, unix_socket_override=container_sock))
         else:

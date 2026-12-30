@@ -152,6 +152,12 @@ class MCPHostBroker:
         return self._unix_socket
 
     @property
+    def _mounted_socket_gid(self) -> int | None:
+        if self._socket_dir is None or self._unix_socket is None:
+            return None
+        return self._unix_socket.stat().st_gid
+
+    @property
     def url(self) -> str:
         if self._server is None:
             raise MCPCodeError("MCPHostBroker is not running; call start() or use `with broker:`.")
@@ -401,8 +407,7 @@ class MCPHostBroker:
                 server = _ThreadingUnixHTTPServer(str(unix_socket), _Handler)
                 on_error.callback(server.server_close)
                 if self._mount_unix_socket:
-                    # The private parent protects the host path. Docker mounts only the socket.
-                    os.chmod(unix_socket, 0o666)  # noqa: S103
+                    os.chmod(unix_socket, 0o660)
                 else:
                     with contextlib.suppress(OSError):
                         os.chmod(unix_socket, stat.S_IRUSR | stat.S_IWUSR)
