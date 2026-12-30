@@ -16,6 +16,7 @@ import secrets
 import socket
 import socketserver
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -104,6 +105,28 @@ else:  # pragma: no cover - Windows does not expose socketserver.UnixStreamServe
     _ThreadingUnixHTTPServer: Any = None
 
 
+def _grant_socket_access(path: Path, uid: int) -> None:
+    if sys.platform != "linux" or path.stat().st_uid == uid:
+        return
+    # Linux POSIX ACL xattr v2 (include/uapi/linux/posix_acl{,_xattr}.h).
+    # Connecting requires write access. Only the named container UID gets it.
+    undefined_id = 0xFFFFFFFF
+    entries = (
+        (0x01, 0b110, undefined_id),  # ACL_USER_OBJ
+        (0x02, 0b010, uid),  # ACL_USER
+        (0x04, 0, undefined_id),  # ACL_GROUP_OBJ
+        (0x10, 0b010, undefined_id),  # ACL_MASK
+        (0x20, 0, undefined_id),  # ACL_OTHER
+    )
+    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+    try:
+        os.setxattr(path, "system.posix_acl_access", acl)
+    except OSError as exc:
+        raise MCPCodeError(
+            f"Cannot grant Docker UID {uid} access to the broker Unix socket: {exc}"
+        ) from exc
+
+
 class MCPHostBroker:
     """Host HTTP/1.1 JSON bridge exposing an :class:`MCPRegistry` to sandboxes.
 
@@ -125,12 +148,14 @@ class MCPHostBroker:
         token: str | None = None,
         max_body_bytes: int = 64 * 1024 * 1024,
         _mount_unix_socket: bool = False,
+        _mounted_socket_uid: int | None = None,
     ) -> None:
         self.registry = registry
         self._bind_host = host
         self._bind_port = port
         self._unix_socket = Path(unix_socket) if unix_socket is not None else None
         self._mount_unix_socket = _mount_unix_socket
+        self._mounted_socket_uid = _mounted_socket_uid
         self._socket_dir: tempfile.TemporaryDirectory[str] | None = None
         self.policy = policy
         self.cache: CacheMiddleware | None = (
@@ -150,12 +175,6 @@ class MCPHostBroker:
     @property
     def unix_socket_path(self) -> Path | None:
         return self._unix_socket
-
-    @property
-    def _mounted_socket_gid(self) -> int | None:
-        if self._socket_dir is None or self._unix_socket is None:
-            return None
-        return self._unix_socket.stat().st_gid
 
     @property
     def url(self) -> str:
@@ -407,7 +426,9 @@ class MCPHostBroker:
                 server = _ThreadingUnixHTTPServer(str(unix_socket), _Handler)
                 on_error.callback(server.server_close)
                 if self._mount_unix_socket:
-                    os.chmod(unix_socket, 0o660)
+                    os.chmod(unix_socket, stat.S_IRUSR | stat.S_IWUSR)
+                    if self._mounted_socket_uid is not None:
+                        _grant_socket_access(unix_socket, self._mounted_socket_uid)
                 else:
                     with contextlib.suppress(OSError):
                         os.chmod(unix_socket, stat.S_IRUSR | stat.S_IWUSR)

@@ -202,6 +202,11 @@ class ScriptRunner:
                     cache=self.cache,
                     middlewares=all_middlewares,
                     _mount_unix_socket=mount_unix_socket,
+                    _mounted_socket_uid=(
+                        self.sandbox._numeric_uid
+                        if isinstance(self.sandbox, DockerSandbox)
+                        else None
+                    ),
                 )
                 self._broker_finalizer = weakref.finalize(self, self._owned_broker.stop)
             if start_http and self._owned_broker._server is None:
