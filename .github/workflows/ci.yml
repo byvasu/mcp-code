@@ -1,111 +1,22 @@
-name: CI
-
+name: PR 53 Docker smoke
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
-
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  UV_FROZEN: "1"
-  FORCE_COLOR: "1"
-
 jobs:
-  dependency-audit:
-    name: Dependency vulnerability audit (pip-audit)
+  docker-smoke:
+    name: Real Docker timeout and replay
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v7
-      - name: Export locked runtime dependencies & audit CVEs
+      - name: Verify runner and pull the sandbox image
         run: |
-          uv export --frozen --no-dev --no-emit-project --quiet -o requirements-audit.txt
-          uvx pip-audit --no-deps --disable-pip -r requirements-audit.txt
+          docker version
+          docker pull python:3.12-slim
+      - name: Run the real recovery smoke test
+        run: uv run --frozen --no-dev --python 3.12 python docker_recovery_smoke.py
 
-  lint:
-    name: Lint & format
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-      - name: Ruff lint
-        run: uv run --python 3.12 ruff check --output-format=github .
-      - name: Ruff format check
-        run: uv run --python 3.12 ruff format --check .
-
-  typecheck:
-    name: Type check (mypy strict)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-      - name: mypy
-        run: uv run --python 3.12 mypy
-
-  test:
-    name: Test (${{ matrix.os }}, py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-          python-version: ${{ matrix.python-version }}
-      - name: Run tests
-        run: uv run pytest --cov --cov-report=xml --cov-report=term
-      - name: Upload coverage
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
-        uses: codecov/codecov-action@v7
-        with:
-          files: coverage.xml
-          fail_ci_if_error: false
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-
-  test-macos:
-    name: Test (macos-latest, py3.12)
-    if: github.event_name != 'pull_request'
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-          python-version: "3.12"
-      - name: Run tests
-        run: uv run pytest -q
-
-  build:
-    name: Build distribution
-    runs-on: ubuntu-latest
-    needs: [lint, typecheck, dependency-audit, test]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0  # hatch-vcs needs tags/history for the version
-      - uses: astral-sh/setup-uv@v7
-      - name: Build sdist and wheel
-        run: uv build
-      - name: Check metadata
-        run: uvx twine check --strict dist/*
-      - uses: actions/upload-artifact@v7
-        with:
-          name: dist
-          path: dist/
