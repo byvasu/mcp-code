@@ -126,20 +126,16 @@ class ScriptRunner:
         self.prebind_connectors = prebind_connectors
 
     # ------------------------------------------------------------------ broker lifecycle
-    def _resolve_broker_bind(self) -> tuple[str, Path | None]:
+    def _resolve_broker_bind(self) -> tuple[str, Path | None, bool]:
         if self._broker_unix_socket is not None:
-            return "127.0.0.1", self._broker_unix_socket
+            return "127.0.0.1", self._broker_unix_socket, False
         if self._broker_host is not None:
-            return self._broker_host, None
+            return self._broker_host, None, False
         if isinstance(self.sandbox, DockerSandbox):
             if os.name != "nt" and hasattr(socket, "AF_UNIX"):
-                sock_name = f"mcpc-{uuid.uuid4().hex[:12]}.sock"
-                sock_path = Path(tempfile.gettempdir()) / sock_name
-                if len(str(sock_path).encode("utf-8")) > 96:
-                    sock_path = Path("/tmp") / sock_name  # noqa: S108
-                return "127.0.0.1", sock_path
-            return "0.0.0.0", None  # noqa: S104
-        return "127.0.0.1", None
+                return "127.0.0.1", None, True
+            return "0.0.0.0", None, False  # noqa: S104
+        return "127.0.0.1", None, False
 
     @staticmethod
     def _stop_extensions_list(exts: list[RuntimeExtension]) -> None:
@@ -196,7 +192,7 @@ class ScriptRunner:
             if self._external_broker is not None:
                 return self._external_broker
             if self._owned_broker is None:
-                host, unix_sock = self._resolve_broker_bind()
+                host, unix_sock, mount_unix_socket = self._resolve_broker_bind()
                 all_middlewares = (*self.extra_middlewares, *self._extension_middlewares())
                 self._owned_broker = MCPHostBroker(
                     self.registry,
@@ -205,6 +201,7 @@ class ScriptRunner:
                     policy=self.policy,
                     cache=self.cache,
                     middlewares=all_middlewares,
+                    _mount_unix_socket=mount_unix_socket,
                 )
                 self._broker_finalizer = weakref.finalize(self, self._owned_broker.stop)
             if start_http and self._owned_broker._server is None:

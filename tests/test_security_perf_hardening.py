@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import stat
 import subprocess
 import sys
 import time
@@ -232,6 +233,40 @@ def test_policy_gate_matches_server_qualified_snake_case_and_globs() -> None:
 
 
 # --- #23: Hardened DockerSandbox & MontySandbox ---
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Docker socket permissions")
+def test_default_docker_broker_mounts_a_socket_from_a_private_directory(
+    registry: MCPRegistry, tmp_path: Path
+) -> None:
+    sandbox = DockerSandbox()
+    with ScriptRunner(registry, sandbox=sandbox, scratch_dir=tmp_path) as runner:
+        broker = runner.broker
+        socket_path = broker.unix_socket_path
+        assert socket_path is not None
+        assert stat.S_ISSOCK(socket_path.stat().st_mode)
+        assert stat.S_IMODE(socket_path.stat().st_mode) == 0o666
+        assert stat.S_IMODE(socket_path.parent.stat().st_mode) == 0o700
+
+        env: dict[str, str] = {}
+        cmd = sandbox._build_docker_command(
+            container_name="test-container",
+            broker=broker,
+            scratch_dir=tmp_path,
+            env_file=tmp_path / "run.env",
+            container_script=Path("/scratch/run.py"),
+            env=env,
+        )
+        assert f"{socket_path.resolve()}:/run/mcp-code/bridge.sock:ro" in cmd
+        assert cmd[cmd.index("--network") + 1] == "none"
+        assert cmd[cmd.index("--user") + 1] == "65534:65534"
+        assert env["MCP_CODE_BRIDGE_URL"] == "unix:///run/mcp-code/bridge.sock"
+
+        explicit_socket = socket_path.with_name("explicit.sock")
+        with MCPHostBroker(registry, unix_socket=explicit_socket):
+            assert stat.S_IMODE(explicit_socket.stat().st_mode) == 0o600
+
+    assert not socket_path.parent.exists()
+
+
 def test_docker_sandbox_hardening_flags_env_file_and_orphan_cleanup(
     registry: MCPRegistry, tmp_path: Path
 ) -> None:

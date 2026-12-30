@@ -17,6 +17,7 @@ import socket
 import socketserver
 import stat
 import sys
+import tempfile
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -123,11 +124,14 @@ class MCPHostBroker:
         middlewares: Sequence[Middleware] = (),
         token: str | None = None,
         max_body_bytes: int = 64 * 1024 * 1024,
+        _mount_unix_socket: bool = False,
     ) -> None:
         self.registry = registry
         self._bind_host = host
         self._bind_port = port
         self._unix_socket = Path(unix_socket) if unix_socket is not None else None
+        self._mount_unix_socket = _mount_unix_socket
+        self._socket_dir: tempfile.TemporaryDirectory[str] | None = None
         self.policy = policy
         self.cache: CacheMiddleware | None = (
             CacheMiddleware()
@@ -375,21 +379,41 @@ class MCPHostBroker:
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown path: {path}"})
 
+        unix_socket = self._unix_socket
+        socket_dir = None
         server: socketserver.BaseServer
-        if self._unix_socket is not None:
-            if not hasattr(socket, "AF_UNIX") or _ThreadingUnixHTTPServer is None:
-                raise MCPCodeError("Unix-domain sockets are not supported on this platform.")
-            self._unix_socket.parent.mkdir(parents=True, exist_ok=True)
-            with contextlib.suppress(FileNotFoundError):
-                self._unix_socket.unlink()
-            server = _ThreadingUnixHTTPServer(str(self._unix_socket), _Handler)
-            with contextlib.suppress(OSError):
-                os.chmod(self._unix_socket, stat.S_IRUSR | stat.S_IWUSR)
-        else:
-            tcp_server = ThreadingHTTPServer((self._bind_host, self._bind_port), _Handler)
-            tcp_server.daemon_threads = True
-            server = tcp_server
+        with contextlib.ExitStack() as on_error:
+            if self._mount_unix_socket:
+                socket_dir = tempfile.TemporaryDirectory(prefix="mcpc-")
+                on_error.callback(socket_dir.cleanup)
+                unix_socket = Path(socket_dir.name) / "bridge.sock"
+                if len(os.fsencode(unix_socket)) > 96:
+                    socket_dir.cleanup()
+                    socket_dir = tempfile.TemporaryDirectory(prefix="mcpc-", dir="/tmp")
+                    on_error.callback(socket_dir.cleanup)
+                    unix_socket = Path(socket_dir.name) / "bridge.sock"
+            if unix_socket is not None:
+                if not hasattr(socket, "AF_UNIX") or _ThreadingUnixHTTPServer is None:
+                    raise MCPCodeError("Unix-domain sockets are not supported on this platform.")
+                unix_socket.parent.mkdir(parents=True, exist_ok=True)
+                with contextlib.suppress(FileNotFoundError):
+                    unix_socket.unlink()
+                server = _ThreadingUnixHTTPServer(str(unix_socket), _Handler)
+                on_error.callback(server.server_close)
+                if self._mount_unix_socket:
+                    # The private parent protects the host path. Docker mounts only the socket.
+                    os.chmod(unix_socket, 0o666)  # noqa: S103
+                else:
+                    with contextlib.suppress(OSError):
+                        os.chmod(unix_socket, stat.S_IRUSR | stat.S_IWUSR)
+            else:
+                tcp_server = ThreadingHTTPServer((self._bind_host, self._bind_port), _Handler)
+                tcp_server.daemon_threads = True
+                server = tcp_server
+            on_error.pop_all()
 
+        self._unix_socket = unix_socket
+        self._socket_dir = socket_dir
         self._server = server
         self._thread = threading.Thread(
             target=server.serve_forever,
@@ -409,7 +433,11 @@ class MCPHostBroker:
         server.server_close()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5)
-        if self._unix_socket is not None:
+        if self._socket_dir is not None:
+            self._socket_dir.cleanup()
+            self._socket_dir = None
+            self._unix_socket = None
+        elif self._unix_socket is not None:
             with contextlib.suppress(OSError):
                 self._unix_socket.unlink()
 
