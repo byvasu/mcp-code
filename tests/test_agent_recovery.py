@@ -85,7 +85,8 @@ def test_policy_crash_is_distinct(registry: MCPRegistry, tmp_path: Path) -> None
         assert not result.execution["retryable"]
 
 
-def test_timeout_holds_write_until_reconciliation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("subprocess", [False, True], ids=["in-process", "subprocess"])
+def test_timeout_holds_write_until_reconciliation(tmp_path: Path, subprocess: bool) -> None:
     started = threading.Event()
     finished = threading.Event()
     release = threading.Event()
@@ -109,15 +110,18 @@ def test_timeout_holds_write_until_reconciliation(tmp_path: Path) -> None:
 
     with MCPRegistry() as reg:
         reg.add_backend(Backend())
-        with ScriptRunner(reg, scratch_dir=tmp_path) as runner:
+        sandbox = SubprocessSandbox() if subprocess else None
+        with ScriptRunner(reg, scratch_dir=tmp_path, sandbox=sandbox) as runner:
             write = "lab.record().unwrap()"
             with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(runner.run, write + "\n" + write, timeout_seconds=2)
+                future = executor.submit(
+                    runner.run, write + "\n" + write, timeout_seconds=4 if subprocess else 2
+                )
                 try:
                     assert started.wait(5)
                     overlapping = runner.run(write)
                     assert overlapping.execution["steps"][0]["reason"] == "reconciliation_required"
-                    first = future.result(timeout=5)
+                    first = future.result(timeout=10)
                     assert first.execution["outcome"] == "timeout"
                     assert first.execution["steps"][0]["status"] == "pending"
                     run_id = first.execution["run_id"]
