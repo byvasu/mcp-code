@@ -147,7 +147,7 @@ def create_langgraph_tools(
 
     if not return_command:
 
-        class ExecutionTool(StructuredTool):
+        class ExecutionTool(StructuredTool):  # type: ignore[misc, unused-ignore]
             """Keep direct string invocations and content/artifact pairs compatible."""
 
             @staticmethod
