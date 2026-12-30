@@ -2,6 +2,7 @@
 
 import asyncio
 import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -95,6 +96,19 @@ def check(label, **options):
 
 
 def main():
+    if sys.argv[1:] == ["--baseline"]:
+        with tempfile.TemporaryDirectory() as tmp, MCPRegistry().add_backend(Ledger()) as registry:
+            with ScriptRunner(
+                registry, sandbox=DockerSandbox(), scratch_dir=Path(tmp) / "scratch",
+                broker_host="0.0.0.0",
+            ) as runner:
+                warm = runner.run("print(lab.probe().unwrap())")
+                assert warm.ok and warm.stdout.strip() == "fixture-ready", warm.to_llm_dict()
+                result = runner.run("ctx.return_result(lab.probe().unwrap())")
+                assert not result.ok and "PermissionError:" in result.stderr, result.to_llm_dict()
+                assert "/scratch/" in result.stderr and "/envelope.json" in result.stderr, result.stderr
+                print("main-baseline: TCP read succeeded, structured result hit the same permission error", flush=True)
+        return
     failed = []
     for label, options in (("linux-default-unix", {}), ("tcp-gateway", {"broker_host": "0.0.0.0"})):
         try:

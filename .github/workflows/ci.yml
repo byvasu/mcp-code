@@ -19,4 +19,9 @@ jobs:
           docker pull python:3.12-slim
       - name: Run the real recovery smoke test
         run: uv run --frozen --no-dev --python 3.12 python docker_recovery_smoke.py
+      - name: Check structured result behavior on main
+        run: |
+          baseline="$RUNNER_TEMP/mcp-code-baseline"
+          git worktree add --detach "$baseline" 1ca98f0cdda1a9681c65b5d01cac6151752688cb
+          uv --directory "$baseline" run --frozen --no-dev --python 3.12 python "$GITHUB_WORKSPACE/docker_recovery_smoke.py" --baseline
 
