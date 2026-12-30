@@ -266,6 +266,15 @@ class DockerSandbox(BaseSandbox):
         self.mount_mcp_code = mount_mcp_code
         self.extra_docker_args = tuple(extra_docker_args)
 
+    @property
+    def _numeric_uid(self) -> int | None:
+        user = (self.user or "").partition(":")[0]
+        if user.isascii() and user.isdecimal() and len(user) <= 10:
+            uid = int(user)
+            if uid < 0xFFFFFFFF:
+                return uid
+        return None
+
     def _build_docker_command(
         self,
         *,
@@ -313,9 +322,6 @@ class DockerSandbox(BaseSandbox):
 
         if use_unix and broker.unix_socket_path is not None:
             container_sock = "/run/mcp-code/bridge.sock"
-            socket_gid = broker._mounted_socket_gid
-            if socket_gid is not None:
-                cmd.extend(["--group-add", str(socket_gid)])
             cmd.extend(["-v", f"{broker.unix_socket_path.resolve()}:{container_sock}:ro"])
             env.update(broker.sandbox_env(run_id=run_id, unix_socket_override=container_sock))
         else:

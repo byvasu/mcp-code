@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import concurrent.futures
+import os
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -244,7 +246,18 @@ def test_default_docker_broker_mounts_a_socket_from_a_private_directory(
         assert socket_path is not None
         assert stat.S_ISSOCK(socket_path.stat().st_mode)
         socket_stat = socket_path.stat()
-        assert stat.S_IMODE(socket_stat.st_mode) == 0o660
+        if socket_stat.st_uid == 65534:
+            assert stat.S_IMODE(socket_stat.st_mode) == 0o600
+        else:
+            assert stat.S_IMODE(socket_stat.st_mode) == 0o620
+            acl = os.getxattr(socket_path, "system.posix_acl_access")
+            assert list(struct.iter_unpack("<HHI", acl[4:])) == [
+                (0x01, 0b110, 0xFFFFFFFF),
+                (0x02, 0b010, 65534),
+                (0x04, 0, 0xFFFFFFFF),
+                (0x10, 0b010, 0xFFFFFFFF),
+                (0x20, 0, 0xFFFFFFFF),
+            ]
         assert stat.S_IMODE(socket_path.parent.stat().st_mode) == 0o700
 
         env: dict[str, str] = {}
@@ -259,7 +272,7 @@ def test_default_docker_broker_mounts_a_socket_from_a_private_directory(
         assert f"{socket_path.resolve()}:/run/mcp-code/bridge.sock:ro" in cmd
         assert cmd[cmd.index("--network") + 1] == "none"
         assert cmd[cmd.index("--user") + 1] == "65534:65534"
-        assert cmd[cmd.index("--group-add") + 1] == str(socket_stat.st_gid)
+        assert "--group-add" not in cmd
         assert env["MCP_CODE_BRIDGE_URL"] == "unix:///run/mcp-code/bridge.sock"
 
         explicit_socket = socket_path.with_name("explicit.sock")

@@ -23,7 +23,7 @@ See the [Authentication & Zero-Secret Security Guide](authentication.md) for OAu
 | `SubprocessSandbox` *(default for SDK integrations)* | Separate OS process + `DEFAULT_ENV_ALLOWLIST` + attempt-scoped scratch dir + wall-clock timeout | Local dev, CI, single-tenant servers |
 | `DockerSandbox` | Hardened container (`--cap-drop=ALL`, `--read-only`, `--pids-limit`, `--user 65534:65534`, mode-`0600` `--env-file`, `--network=none` over `AF_UNIX`, forced timeout cleanup) | Production multi-step scripts needing DuckDB, PySpark, pandas, or scratch files |
 
-On Linux, the default Docker runner creates its broker socket inside a private host directory and mounts just the socket into the container as read-only. Docker adds the socket's group to the non-root container, and the script connects using its per-attempt broker credentials.
+On Linux, the default Docker runner creates its broker socket inside a private host directory and mounts just the socket into the container as read-only. A POSIX access control list grants the container's numeric UID permission to connect, and the script uses its per-attempt broker credentials.
 | `MontySandbox` *(`mcp-code[monty]`)* | Zero-FS, zero-network Rust Python isolate (`pydantic-monty`) + sub-millisecond startup + memory/recursion caps | High-security untrusted pure-Python orchestration without Docker |
 | `InProcessSandbox` | Same process (`ContextVar` isolation + worker thread timeout) | Ultra-fast unit tests & trusted internal scripts |
 
