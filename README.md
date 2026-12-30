@@ -190,7 +190,10 @@ agent = create_agent(
 )
 ```
 
-*(Pass `return_command=True` on `mcp_lg.tools()` to return LangGraph `Command(update=..., goto=...)` with allowlisted `allowed_state_keys` and `allowed_goto_nodes`.)*
+Pass `return_command=True` on `mcp_lg.tools()` to return a LangGraph
+`Command(update=..., goto=...)` with allowlisted state keys and routing targets.
+State and routing take effect after a completed run by default. See the
+[SDK recovery options](docs/guides/sdk-integrations.md).
 
 ### LangChain DeepAgents
 
@@ -213,7 +216,9 @@ agent = create_deep_agent(
 
 ### Google ADK
 
-Plugs directly into `LlmAgent`'s native `BaseCodeExecutor` (or async function `tools()`), syncing `ctx.set_state(...)` into ADK `session.state`:
+Plug into `LlmAgent` through the native `BaseCodeExecutor` or async function tools.
+Both modes withhold staged state after failed or partial runs by default. See the
+[ADK error and state behavior](docs/guides/sdk-integrations.md#google-adk).
 
 ```python
 from google.adk.agents import LlmAgent

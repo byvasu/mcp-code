@@ -40,6 +40,7 @@ class MCPCodeLangGraph(BaseSDKIntegration):
         *,
         inline_api: bool | None = None,
         return_command: bool = False,
+        retain_partial_state: bool = False,
         approval_node: str = "human_review",
         allowed_state_keys: Collection[str] | None = None,
         allowed_goto_nodes: Collection[str] | None = None,
@@ -59,6 +60,7 @@ class MCPCodeLangGraph(BaseSDKIntegration):
             inline_api=effective_inline,
             single_tool=single_tool,
             return_command=return_command,
+            retain_partial_state=retain_partial_state,
             approval_node=approval_node,
             allowed_state_keys=allowed_state_keys,
             allowed_goto_nodes=allowed_goto_nodes,
@@ -69,6 +71,7 @@ def create_langgraph_tools(
     runner: ScriptRunner,
     *,
     return_command: bool = False,
+    retain_partial_state: bool = False,
     approval_node: str = "human_review",
     inline_api: bool = False,
     single_tool: bool = False,
@@ -77,6 +80,7 @@ def create_langgraph_tools(
 ) -> list[Any]:
     """Build LangChain/LangGraph tools backed by ``runner``."""
     try:
+        from langchain_core.messages import ToolMessage
         from langchain_core.tools import StructuredTool
     except ImportError as exc:
         raise ImportError(
@@ -133,7 +137,7 @@ def create_langgraph_tools(
 
     exec_description = (
         "Run Python code using pre-bound MCP connector classes, `ToolCaller`, and `ctx` "
-        "(`ctx.return_result(...)`, `ctx.register_artifact(...)`)."
+        "(`ctx.return_result(...)`, `ctx.register_artifact(...)`). " + runner.policy_prompt()
     )
     if inline_api:
         api_block = runner.render_api()
@@ -143,10 +147,30 @@ def create_langgraph_tools(
 
     if not return_command:
 
+        class ExecutionTool(StructuredTool):  # type: ignore[misc, unused-ignore]
+            """Keep direct string invocations and content/artifact pairs compatible."""
+
+            @staticmethod
+            def _mark_failure(value: Any) -> Any:
+                if (
+                    isinstance(value, ToolMessage)
+                    and isinstance(value.artifact, dict)
+                    and value.artifact.get("execution_failed")
+                ):
+                    value.status = "error"
+                return value
+
+            def run(self, *args: Any, **kwargs: Any) -> Any:
+                return self._mark_failure(super().run(*args, **kwargs))
+
+            async def arun(self, *args: Any, **kwargs: Any) -> Any:
+                return self._mark_failure(await super().arun(*args, **kwargs))
+
         def run_mcp_code(code: str) -> tuple[str, dict[str, Any]]:
             """Execute Python code with MCP connectors, ToolCaller, and ctx pre-bound."""
             env = runner.run(code)
             artifact = {
+                "execution_failed": not env.ok,
                 "artifacts": [a.to_dict() for a in env.artifacts],
                 "state_updates": env.state_updates,
                 "trace": [
@@ -163,7 +187,7 @@ def create_langgraph_tools(
             }
             return env.to_llm_text(), artifact
 
-        exec_tool = StructuredTool.from_function(
+        exec_tool = ExecutionTool.from_function(
             func=run_mcp_code,
             name="run_mcp_code",
             description=exec_description,
@@ -175,7 +199,6 @@ def create_langgraph_tools(
             else [list_tool, search_tool, inspect_tool, exec_tool]
         )
 
-    from langchain_core.messages import ToolMessage
     from langchain_core.tools import InjectedToolCallId, tool
     from langgraph.types import Command
 
@@ -189,7 +212,10 @@ def create_langgraph_tools(
             content=env.to_llm_text(),
             artifact=[a.to_dict() for a in env.artifacts],
             tool_call_id=tool_call_id,
+            status="success" if env.ok else "error",
         )
+        if (not env.ok or env.execution.get("outcome") == "partial") and not retain_partial_state:
+            return Command(update={"messages": [msg]})
         safe_state: dict[str, Any] = {}
         for k, v in env.state_updates.items():
             if k in _RESERVED_STATE_KEYS:

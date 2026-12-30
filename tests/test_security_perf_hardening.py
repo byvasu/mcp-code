@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import concurrent.futures
+import os
+import stat
+import struct
 import subprocess
 import sys
 import time
@@ -232,6 +235,53 @@ def test_policy_gate_matches_server_qualified_snake_case_and_globs() -> None:
 
 
 # --- #23: Hardened DockerSandbox & MontySandbox ---
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Docker socket permissions")
+def test_default_docker_broker_mounts_a_socket_from_a_private_directory(
+    registry: MCPRegistry, tmp_path: Path
+) -> None:
+    sandbox = DockerSandbox()
+    with ScriptRunner(registry, sandbox=sandbox, scratch_dir=tmp_path) as runner:
+        broker = runner.broker
+        socket_path = broker.unix_socket_path
+        assert socket_path is not None
+        assert stat.S_ISSOCK(socket_path.stat().st_mode)
+        socket_stat = socket_path.stat()
+        if socket_stat.st_uid == 65534:
+            assert stat.S_IMODE(socket_stat.st_mode) == 0o600
+        else:
+            assert stat.S_IMODE(socket_stat.st_mode) == 0o620
+            acl = os.getxattr(socket_path, "system.posix_acl_access")
+            assert list(struct.iter_unpack("<HHI", acl[4:])) == [
+                (0x01, 0b110, 0xFFFFFFFF),
+                (0x02, 0b010, 65534),
+                (0x04, 0, 0xFFFFFFFF),
+                (0x10, 0b010, 0xFFFFFFFF),
+                (0x20, 0, 0xFFFFFFFF),
+            ]
+        assert stat.S_IMODE(socket_path.parent.stat().st_mode) == 0o700
+
+        env: dict[str, str] = {}
+        cmd = sandbox._build_docker_command(
+            container_name="test-container",
+            broker=broker,
+            scratch_dir=tmp_path,
+            env_file=tmp_path / "run.env",
+            container_script=Path("/scratch/run.py"),
+            env=env,
+        )
+        assert f"{socket_path.resolve()}:/run/mcp-code/bridge.sock:ro" in cmd
+        assert cmd[cmd.index("--network") + 1] == "none"
+        assert cmd[cmd.index("--user") + 1] == "65534:65534"
+        assert "--group-add" not in cmd
+        assert env["MCP_CODE_BRIDGE_URL"] == "unix:///run/mcp-code/bridge.sock"
+
+        explicit_socket = socket_path.with_name("explicit.sock")
+        with MCPHostBroker(registry, unix_socket=explicit_socket):
+            assert stat.S_IMODE(explicit_socket.stat().st_mode) == 0o600
+
+    assert not socket_path.parent.exists()
+
+
 def test_docker_sandbox_hardening_flags_env_file_and_orphan_cleanup(
     registry: MCPRegistry, tmp_path: Path
 ) -> None:
@@ -449,9 +499,11 @@ def test_deepagents_local_env_injection_and_safe_shell_env(
         root_dir: Path
         env: dict[str, str] = field(default_factory=dict)
         seen_commands: list[str] = field(default_factory=list)
+        saw_bridge_token: bool = False
 
         def execute(self, command: str, timeout: int | None = None) -> dict[str, Any]:
             self.seen_commands.append(command)
+            self.saw_bridge_token = "MCP_CODE_BRIDGE_TOKEN" in self.env
             return {"exit_code": 0, "output": "ok"}
 
     with MCPCodeDeepAgent(registry, scratch_dir=tmp_path / "da") as mcp_da:
@@ -463,7 +515,8 @@ def test_deepagents_local_env_injection_and_safe_shell_env(
         wrapped = mcp_da.wrap_backend(inner)
         wrapped.execute("python script.py")
         # Bridge token injected natively into inner.env, NEVER placed in shell command string
-        assert "MCP_CODE_BRIDGE_TOKEN" in inner.env
+        assert inner.saw_bridge_token
+        assert "MCP_CODE_BRIDGE_TOKEN" not in inner.env
         assert "MCP_CODE_BRIDGE_TOKEN" not in inner.seen_commands[0]
         assert inner.seen_commands[0] == "python script.py"
 

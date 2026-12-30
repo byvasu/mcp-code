@@ -96,7 +96,7 @@ class Retry:
         delay = self.backoff
         result = await call_next(request)
         for attempt in range(1, max(self.attempts, 1)):
-            if result.ok:
+            if result.ok or result.meta.get("policy_denied"):
                 break
             await asyncio.sleep(delay)
             delay = min(delay * 2, self.max_backoff)
@@ -398,6 +398,38 @@ class PolicyGate:
         self.calls = 0
         self.writes = 0
 
+    def budget(self) -> dict[str, Any]:
+        """Snapshot the shared gate counters without consuming a call."""
+        return {
+            "scope": "gate",
+            "remaining_calls": None
+            if self.max_calls is None
+            else max(0, self.max_calls - self.calls),
+            "remaining_writes": None
+            if self.max_writes is None
+            else max(0, self.max_writes - self.writes),
+        }
+
+    def describe(self) -> str:
+        """Describe static rules without invoking a custom check or spending budget."""
+        rules = [
+            f"calls={self.max_calls if self.max_calls is not None else 'unlimited'}",
+            f"writes={self.max_writes if self.max_writes is not None else 'unlimited'}",
+            f"destructive={'permitted' if self.allow_destructive else 'blocked'}",
+            f"on_violation={self.on_violation}",
+        ]
+        if self.allow is not None:
+            rules.append(f"allow only {sorted(self.allow)!r}")
+        if self.deny:
+            rules.append(f"deny {sorted(self.deny)!r}")
+        if type(self).check is not PolicyGate.check:
+            rules.append("additional host checks apply")
+        return (
+            "Host policy: "
+            + ", ".join(rules)
+            + ". Limits span scripts until host reset, including cache hits."
+        )
+
     @staticmethod
     def _matches(server: str, tool: str, patterns: set[str]) -> bool:
         """Match raw name, ``snake_case`` name, ``server.tool``, and glob patterns."""
@@ -449,5 +481,7 @@ class PolicyGate:
         if reason is not None:
             if self.on_violation == "raise":
                 raise PolicyViolation(f"{request.server}.{request.tool}: {reason}")
-            return ToolResult.failure(request.server, request.tool, f"PolicyViolation: {reason}")
+            return ToolResult.failure(
+                request.server, request.tool, f"PolicyViolation: {reason}"
+            ).with_meta(policy_denied=True)
         return await call_next(request)

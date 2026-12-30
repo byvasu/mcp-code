@@ -14,6 +14,7 @@ import os
 import re
 import socket
 import tempfile
+import threading
 import uuid
 import weakref
 from collections import defaultdict
@@ -84,6 +85,7 @@ class ScriptRunner:
         renderer: PythonClassRenderer | None = None,
         searcher: ToolSearcher | None = None,
         policy: PolicyGate | None = None,
+        strict: bool = False,
         cache: CacheMiddleware | bool = False,
         extra_middlewares: Sequence[Middleware] = (),
         extensions: Sequence[RuntimeExtension] = (),
@@ -98,6 +100,7 @@ class ScriptRunner:
             Path(broker_unix_socket) if broker_unix_socket is not None else None
         )
         self._owned_broker: MCPHostBroker | None = None
+        self._broker_lock = threading.Lock()
         self._broker_finalizer: weakref.finalize[Any, Any] | None = None
         self.scratch_dir = (
             Path(scratch_dir) if scratch_dir else Path(tempfile.gettempdir()) / "mcp-code-scratch"
@@ -112,6 +115,7 @@ class ScriptRunner:
         self.renderer = renderer or PythonClassRenderer()
         self.searcher: ToolSearcher = searcher or BM25ToolSearcher()
         self.policy = policy
+        self.strict = strict
         self.cache = cache
         self.extra_middlewares = tuple(extra_middlewares)
         self.extensions: tuple[RuntimeExtension, ...] = tuple(extensions)
@@ -122,20 +126,16 @@ class ScriptRunner:
         self.prebind_connectors = prebind_connectors
 
     # ------------------------------------------------------------------ broker lifecycle
-    def _resolve_broker_bind(self) -> tuple[str, Path | None]:
+    def _resolve_broker_bind(self) -> tuple[str, Path | None, bool]:
         if self._broker_unix_socket is not None:
-            return "127.0.0.1", self._broker_unix_socket
+            return "127.0.0.1", self._broker_unix_socket, False
         if self._broker_host is not None:
-            return self._broker_host, None
+            return self._broker_host, None, False
         if isinstance(self.sandbox, DockerSandbox):
             if os.name != "nt" and hasattr(socket, "AF_UNIX"):
-                sock_name = f"mcpc-{uuid.uuid4().hex[:12]}.sock"
-                sock_path = Path(tempfile.gettempdir()) / sock_name
-                if len(str(sock_path).encode("utf-8")) > 96:
-                    sock_path = Path("/tmp") / sock_name  # noqa: S108
-                return "127.0.0.1", sock_path
-            return "0.0.0.0", None  # noqa: S104
-        return "127.0.0.1", None
+                return "127.0.0.1", None, True
+            return "0.0.0.0", None, False  # noqa: S104
+        return "127.0.0.1", None, False
 
     @staticmethod
     def _stop_extensions_list(exts: list[RuntimeExtension]) -> None:
@@ -187,27 +187,33 @@ class ScriptRunner:
         return frozenset(schemes)
 
     def _get_or_create_broker(self, *, start_http: bool) -> MCPHostBroker:
-        self._ensure_extensions_started()
-        if self._external_broker is not None:
-            return self._external_broker
-        if self._owned_broker is None:
-            host, unix_sock = self._resolve_broker_bind()
-            all_middlewares = (*self.extra_middlewares, *self._extension_middlewares())
-            self._owned_broker = MCPHostBroker(
-                self.registry,
-                host=host,
-                unix_socket=unix_sock,
-                policy=self.policy,
-                cache=self.cache,
-                middlewares=all_middlewares,
-            )
-            self._broker_finalizer = weakref.finalize(self, self._owned_broker.stop)
-        if start_http and self._owned_broker._server is None:
-            self._owned_broker.start()
-        return self._owned_broker
+        with self._broker_lock:
+            self._ensure_extensions_started()
+            if self._external_broker is not None:
+                return self._external_broker
+            if self._owned_broker is None:
+                host, unix_sock, mount_unix_socket = self._resolve_broker_bind()
+                all_middlewares = (*self.extra_middlewares, *self._extension_middlewares())
+                self._owned_broker = MCPHostBroker(
+                    self.registry,
+                    host=host,
+                    unix_socket=unix_sock,
+                    policy=self.policy,
+                    cache=self.cache,
+                    middlewares=all_middlewares,
+                    _mount_unix_socket=mount_unix_socket,
+                    _mounted_socket_uid=(
+                        self.sandbox._numeric_uid
+                        if isinstance(self.sandbox, DockerSandbox)
+                        else None
+                    ),
+                )
+                self._broker_finalizer = weakref.finalize(self, self._owned_broker.stop)
+            if start_http and self._owned_broker._server is None:
+                self._owned_broker.start()
+            return self._owned_broker
 
     def start(self) -> ScriptRunner:
-        self._ensure_extensions_started()
         self._get_or_create_broker(start_http=True)
         return self
 
@@ -241,6 +247,23 @@ class ScriptRunner:
         return self._get_or_create_broker(start_http=True)
 
     # ------------------------------------------------------------------ discovery helpers
+    def policy_prompt(self, *, include_script_timeout: bool = True) -> str:
+        policy = self._external_broker.policy if self._external_broker else self.policy
+        rules = policy.describe() if policy else "No host PolicyGate configured."
+        timeout = (
+            f"The default script timeout is {self.timeout_seconds:g}s. "
+            if include_script_timeout
+            else ""
+        )
+        return (
+            f"{rules} Unannotated tools count as writes. "
+            f"{timeout}"
+            "Use .unwrap() on required calls. Check execution.steps and failed_calls "
+            "even when ok=true. "
+            "Preserve completed writes. Never replay uncertain writes after a timeout. "
+            "Stop on exhausted call budget. For a denial choose a permitted alternative."
+        )
+
     def total_tool_count(self) -> int:
         """Total number of tools across all registered MCP servers."""
         return sum(len(self.registry.connector(name).tools()) for name in self.registry.names)
@@ -282,7 +305,7 @@ class ScriptRunner:
                 f"(offset={offset}). Use `search_mcp_tools(query, server={name!r})` "
                 "or pass a higher `offset` to see more."
             )
-        return rendered
+        return f"{rendered}\n# {self.policy_prompt()}"
 
     def search_tools(
         self,
@@ -325,7 +348,7 @@ class ScriptRunner:
             include_helpers=include_helpers,
             standalone=standalone,
         )
-        return f"{header}\n\n{rendered}"
+        return f"{header}\n\n{rendered}\n# {self.policy_prompt()}"
 
     def render_api(
         self,
@@ -377,7 +400,13 @@ class ScriptRunner:
             exec_kwargs["extensions"] = self.extensions
 
         ext_trace: list[ToolCallRecord] = []
-        res = self.sandbox.execute(code, **exec_kwargs)
+        broker.begin_attempt(attempt_id)
+        try:
+            res = self.sandbox.execute(code, **exec_kwargs)
+        except BaseException:
+            broker.finish_attempt(attempt_id, timeout=True)
+            raise
+        execution = broker.finish_attempt(attempt_id, timeout=res.timed_out)
         for ext in self.extensions:
             with contextlib.suppress(Exception):
                 ext_trace.extend(ext.on_run_end(run_id=attempt_id, timed_out=res.timed_out))
@@ -396,6 +425,19 @@ class ScriptRunner:
         env.stderr = res.stderr
         env.trace = run_trace
         env.ok = res.ok and env.ok
+        execution["script_ok"] = env.ok
+        failed = any(not record.ok for record in run_trace)
+        if res.timed_out:
+            execution["outcome"] = "timeout"
+        elif not env.ok:
+            execution["outcome"] = "failed"
+        elif failed:
+            execution["outcome"] = "partial"
+        else:
+            execution["outcome"] = "completed"
+        if self.strict and failed:
+            env.ok = False
+        env.execution = execution
         return self.guard.apply(env, run_id=attempt_id)
 
 

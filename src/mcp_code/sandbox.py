@@ -186,7 +186,7 @@ class SubprocessSandbox(BaseSandbox):
 
         run_id = (extra_env or {}).get(ENV_RUN_ID, "")
         overlay: dict[str, str] = {
-            **broker.sandbox_env(),
+            **broker.sandbox_env(run_id=run_id),
             ENV_RESULT_FILE: str(result_file),
             "MCP_CODE_SCRATCH_DIR": str(scratch_dir),
             **(dict(extra_env) if extra_env else {}),
@@ -266,6 +266,15 @@ class DockerSandbox(BaseSandbox):
         self.mount_mcp_code = mount_mcp_code
         self.extra_docker_args = tuple(extra_docker_args)
 
+    @property
+    def _numeric_uid(self) -> int | None:
+        user = (self.user or "").partition(":")[0]
+        if user.isascii() and user.isdecimal() and len(user) <= 10:
+            uid = int(user)
+            if uid < 0xFFFFFFFF:
+                return uid
+        return None
+
     def _build_docker_command(
         self,
         *,
@@ -313,11 +322,11 @@ class DockerSandbox(BaseSandbox):
 
         if use_unix and broker.unix_socket_path is not None:
             container_sock = "/run/mcp-code/bridge.sock"
-            cmd.extend(["-v", f"{broker.unix_socket_path.resolve()}:{container_sock}"])
-            env.update(broker.sandbox_env(unix_socket_override=container_sock))
+            cmd.extend(["-v", f"{broker.unix_socket_path.resolve()}:{container_sock}:ro"])
+            env.update(broker.sandbox_env(run_id=run_id, unix_socket_override=container_sock))
         else:
             cmd.extend(["--add-host", f"{self.host_gateway}:host-gateway"])
-            env.update(broker.sandbox_env(host_override=self.host_gateway))
+            env.update(broker.sandbox_env(run_id=run_id, host_override=self.host_gateway))
 
         for ext in extensions:
             ext_sockets = ext.unix_sockets()

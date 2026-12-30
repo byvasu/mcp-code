@@ -132,7 +132,7 @@ class ClientBackend:
         except Exception as exc:
             return ToolResult.failure(
                 self.name, name, exc, duration_ms=(time.perf_counter() - start) * 1000
-            )
+            ).with_meta(outcome_unknown=True)
         return ToolResult.from_mcp(
             self.name,
             name,

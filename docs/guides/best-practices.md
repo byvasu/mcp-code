@@ -95,7 +95,10 @@ mcp_lg = MCPCodeLangGraph.from_config(
 )
 ```
 
-Every call — including blocked `PolicyViolation` attempts — is recorded in `mcp_lg.trace.records`.
+Inspect `mcp_lg.trace` for the host audit record, including blocked policy calls.
+After a timeout, use the execution report to identify completed and pending writes.
+Keep the same broker across recovery attempts and reconcile an uncertain write before
+replaying it. See the [recovery workflow](context-and-sandboxes.md#recovering-after-a-failed-script).
 
 ---
 

@@ -7,6 +7,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 
 ## [Unreleased]
 
+### Added
+
+- SDK prompts describe the active `PolicyGate`, and execution responses report per-call
+  outcomes, remaining budgets and recovery guidance alongside existing result fields (#52).
+- The host broker holds matching writes with uncertain outcomes until reconciliation.
+  LangGraph command tools apply state and routing only after a completed run by default (#52).
+- Native Deep Agents shell commands use broker-scoped recovery credentials. ADK native
+  errors include an execution report, and both ADK modes apply staged state only after
+  completed runs by default (#52).
+
 ## [1.0.0] - 2026-12-21
 
 First stable `v1.0.0` production release of **`mcp-code`** — adding the pluggable `RuntimeExtension` architecture, `DataHandle` / host-side `SpillMiddleware` data plane, Tier-1 `DuckDBExtension` (ZSTD Parquet), Tier-2 zero-JVM `SparkExtension` (`SparkConnectProxy` + `SparkPolicyGate`), cross-OS `DockerSandbox` hardening, and a comprehensive PyPI & MkDocs user guide.

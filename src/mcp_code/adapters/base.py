@@ -68,6 +68,7 @@ class BaseSDKIntegration:
         broker_unix_socket: str | Path | None = None,
         scratch_dir: str | Path | None = None,
         policy: PolicyGate | None = None,
+        strict: bool = False,
         cache: CacheMiddleware | bool = True,
         guard: ContextBudgetGuard | None = None,
         renderer: PythonClassRenderer | None = None,
@@ -96,6 +97,7 @@ class BaseSDKIntegration:
             broker_unix_socket=broker_unix_socket,
             scratch_dir=scratch_dir,
             policy=policy if policy is not None else self.default_policy(),
+            strict=strict,
             cache=cache,
             guard=guard,
             renderer=renderer,
@@ -126,6 +128,7 @@ class BaseSDKIntegration:
         sandbox: Sandbox | None = None,
         scratch_dir: str | Path | None = None,
         policy: PolicyGate | None = None,
+        strict: bool = False,
         cache: CacheMiddleware | bool = True,
         extensions: Sequence[RuntimeExtension] = (),
         max_context_chars: int = 16_000,
@@ -141,6 +144,7 @@ class BaseSDKIntegration:
             sandbox=sandbox,
             scratch_dir=scratch_dir,
             policy=policy,
+            strict=strict,
             cache=cache,
             extensions=merged_extensions,
             max_context_chars=max_context_chars,
@@ -234,7 +238,7 @@ class BaseSDKIntegration:
     ) -> str:
         """Compose base instructions with live Python classes (deduplicating when in tools)."""
         should_include = (not self._api_inlined_in_tools) if include_api is None else include_api
-        notes: list[str] = [_PREBOUND_SCOPE_NOTE]
+        notes: list[str] = [_PREBOUND_SCOPE_NOTE, self.runner.policy_prompt()]
         if isinstance(self.runner.sandbox, MontySandbox):
             notes.append(_MONTY_RUNTIME_NOTE)
         if not should_include and not self._api_inlined_in_tools:

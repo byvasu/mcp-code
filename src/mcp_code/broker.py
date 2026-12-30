@@ -16,7 +16,9 @@ import secrets
 import socket
 import socketserver
 import stat
+import struct
 import sys
+import tempfile
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -28,6 +30,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from mcp_code._json import dumps_bytes, loads_bytes
+from mcp_code._recovery import Attempt, Recovery
 from mcp_code.backend.bridge import ENV_BRIDGE_TOKEN, ENV_BRIDGE_URL, HEADER_RUN_ID
 from mcp_code.errors import ConfigError, MCPCodeError, PolicyViolation
 from mcp_code.middleware import CacheMiddleware, CallNext, Middleware, PolicyGate, Trace
@@ -102,6 +105,28 @@ else:  # pragma: no cover - Windows does not expose socketserver.UnixStreamServe
     _ThreadingUnixHTTPServer: Any = None
 
 
+def _grant_socket_access(path: Path, uid: int) -> None:
+    if sys.platform != "linux" or path.stat().st_uid == uid:
+        return
+    # Linux POSIX ACL xattr v2 (include/uapi/linux/posix_acl{,_xattr}.h).
+    # Connecting requires write access. Only the named container UID gets it.
+    undefined_id = 0xFFFFFFFF
+    entries = (
+        (0x01, 0b110, undefined_id),  # ACL_USER_OBJ
+        (0x02, 0b010, uid),  # ACL_USER
+        (0x04, 0, undefined_id),  # ACL_GROUP_OBJ
+        (0x10, 0b010, undefined_id),  # ACL_MASK
+        (0x20, 0, undefined_id),  # ACL_OTHER
+    )
+    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+    try:
+        os.setxattr(path, "system.posix_acl_access", acl)
+    except OSError as exc:
+        raise MCPCodeError(
+            f"Cannot grant Docker UID {uid} access to the broker Unix socket: {exc}"
+        ) from exc
+
+
 class MCPHostBroker:
     """Host HTTP/1.1 JSON bridge exposing an :class:`MCPRegistry` to sandboxes.
 
@@ -122,11 +147,16 @@ class MCPHostBroker:
         middlewares: Sequence[Middleware] = (),
         token: str | None = None,
         max_body_bytes: int = 64 * 1024 * 1024,
+        _mount_unix_socket: bool = False,
+        _mounted_socket_uid: int | None = None,
     ) -> None:
         self.registry = registry
         self._bind_host = host
         self._bind_port = port
         self._unix_socket = Path(unix_socket) if unix_socket is not None else None
+        self._mount_unix_socket = _mount_unix_socket
+        self._mounted_socket_uid = _mounted_socket_uid
+        self._socket_dir: tempfile.TemporaryDirectory[str] | None = None
         self.policy = policy
         self.cache: CacheMiddleware | None = (
             CacheMiddleware()
@@ -135,6 +165,8 @@ class MCPHostBroker:
         )
         self._extra_middlewares = tuple(middlewares)
         self.trace = Trace()
+        self._recovery = Recovery()
+        self._attempts: dict[str, tuple[str, Attempt]] = {}
         self.token = token or secrets.token_urlsafe(32)
         self.max_body_bytes = max(1024, max_body_bytes)
         self._server: socketserver.BaseServer | None = None
@@ -167,6 +199,7 @@ class MCPHostBroker:
     def sandbox_env(
         self,
         *,
+        run_id: str = "",
         host_override: str | None = None,
         unix_socket_override: str | None = None,
     ) -> dict[str, str]:
@@ -179,16 +212,36 @@ class MCPHostBroker:
             base_url = f"http://{host_override}:{self.port}"
         else:
             base_url = self.url
+        active = self._attempts.get(run_id)
         return {
             ENV_BRIDGE_URL: base_url,
-            ENV_BRIDGE_TOKEN: self.token,
+            ENV_BRIDGE_TOKEN: active[0] if active else self.token,
         }
+
+    def begin_attempt(self, run_id: str) -> Attempt:
+        inner: tuple[Middleware, ...] = self._extra_middlewares
+        if self.cache is not None:
+            inner = (self.cache, *inner)
+        attempt = Attempt(self._recovery, run_id, self.policy, inner)
+        self._attempts[run_id] = (secrets.token_urlsafe(32), attempt)
+        return attempt
+
+    def finish_attempt(self, run_id: str, *, timeout: bool) -> dict[str, Any]:
+        _, attempt = self._attempts.pop(run_id)
+        return attempt.finish(timeout)
+
+    def reconcile_writes(self, run_id: str) -> None:
+        """Permit repeats after the host has verified the remote outcome of this run."""
+        self._recovery.reconcile(run_id)
 
     def _middlewares_for_call(self, *, run_id: str | None = None) -> tuple[Middleware, ...]:
         mws: list[Middleware] = []
         if run_id:
             mws.append(_TagRunIdMiddleware(run_id))
         mws.append(self.trace)
+        active = self._attempts.get(run_id) if run_id else None
+        if active is not None:
+            return (*mws, active[1])
         if self.policy is not None:
             mws.append(self.policy)
         if self.cache is not None:
@@ -217,6 +270,11 @@ class MCPHostBroker:
 
             def _authorized(self) -> bool:
                 auth = self.headers.get("Authorization", "")
+                self.attempt: Attempt | None = None
+                active = broker._attempts.get(self.headers.get(HEADER_RUN_ID, ""))
+                if active and hmac.compare_digest(auth, f"Bearer {active[0]}"):
+                    self.attempt = active[1]
+                    return True
                 expected = f"Bearer {broker.token}"
                 return hmac.compare_digest(auth, expected)
 
@@ -318,9 +376,15 @@ class MCPHostBroker:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing 'tool'"})
                         return
                     try:
-                        conn = broker.registry.connector(server_name).use(
-                            *broker._middlewares_for_call(run_id=run_id)
-                        )
+                        if self.attempt is not None:
+                            middlewares: tuple[Middleware, ...] = (
+                                _TagRunIdMiddleware(self.attempt.run_id),
+                                broker.trace,
+                                self.attempt,
+                            )
+                        else:
+                            middlewares = broker._middlewares_for_call(run_id=run_id)
+                        conn = broker.registry.connector(server_name).use(*middlewares)
                         res = conn.call(tool_name, arguments)
                     except PolicyViolation as exc:
                         self._send_json(
@@ -340,21 +404,42 @@ class MCPHostBroker:
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown path: {path}"})
 
+        unix_socket = self._unix_socket
+        socket_dir = None
         server: socketserver.BaseServer
-        if self._unix_socket is not None:
-            if not hasattr(socket, "AF_UNIX") or _ThreadingUnixHTTPServer is None:
-                raise MCPCodeError("Unix-domain sockets are not supported on this platform.")
-            self._unix_socket.parent.mkdir(parents=True, exist_ok=True)
-            with contextlib.suppress(FileNotFoundError):
-                self._unix_socket.unlink()
-            server = _ThreadingUnixHTTPServer(str(self._unix_socket), _Handler)
-            with contextlib.suppress(OSError):
-                os.chmod(self._unix_socket, stat.S_IRUSR | stat.S_IWUSR)
-        else:
-            tcp_server = ThreadingHTTPServer((self._bind_host, self._bind_port), _Handler)
-            tcp_server.daemon_threads = True
-            server = tcp_server
+        with contextlib.ExitStack() as on_error:
+            if self._mount_unix_socket:
+                socket_dir = tempfile.TemporaryDirectory(prefix="mcpc-")
+                on_error.callback(socket_dir.cleanup)
+                unix_socket = Path(socket_dir.name) / "bridge.sock"
+                if len(os.fsencode(unix_socket)) > 96:
+                    socket_dir.cleanup()
+                    socket_dir = tempfile.TemporaryDirectory(prefix="mcpc-", dir="/tmp")
+                    on_error.callback(socket_dir.cleanup)
+                    unix_socket = Path(socket_dir.name) / "bridge.sock"
+            if unix_socket is not None:
+                if not hasattr(socket, "AF_UNIX") or _ThreadingUnixHTTPServer is None:
+                    raise MCPCodeError("Unix-domain sockets are not supported on this platform.")
+                unix_socket.parent.mkdir(parents=True, exist_ok=True)
+                with contextlib.suppress(FileNotFoundError):
+                    unix_socket.unlink()
+                server = _ThreadingUnixHTTPServer(str(unix_socket), _Handler)
+                on_error.callback(server.server_close)
+                if self._mount_unix_socket:
+                    os.chmod(unix_socket, stat.S_IRUSR | stat.S_IWUSR)
+                    if self._mounted_socket_uid is not None:
+                        _grant_socket_access(unix_socket, self._mounted_socket_uid)
+                else:
+                    with contextlib.suppress(OSError):
+                        os.chmod(unix_socket, stat.S_IRUSR | stat.S_IWUSR)
+            else:
+                tcp_server = ThreadingHTTPServer((self._bind_host, self._bind_port), _Handler)
+                tcp_server.daemon_threads = True
+                server = tcp_server
+            on_error.pop_all()
 
+        self._unix_socket = unix_socket
+        self._socket_dir = socket_dir
         self._server = server
         self._thread = threading.Thread(
             target=server.serve_forever,
@@ -374,7 +459,11 @@ class MCPHostBroker:
         server.server_close()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5)
-        if self._unix_socket is not None:
+        if self._socket_dir is not None:
+            self._socket_dir.cleanup()
+            self._socket_dir = None
+            self._unix_socket = None
+        elif self._unix_socket is not None:
             with contextlib.suppress(OSError):
                 self._unix_socket.unlink()
 

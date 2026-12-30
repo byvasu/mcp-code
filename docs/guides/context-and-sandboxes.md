@@ -4,7 +4,7 @@
 
 When an AI agent executes Python in a subprocess, container, or isolate, **never place MCP API keys or `mcp.json` inside the sandbox**.
 
-Instead, `MCPHostBroker` runs in your trusted host process and exposes an authenticated HTTP/1.1 keep-alive JSON API bound to `127.0.0.1`, a Docker gateway interface, or a Unix-domain socket (`AF_UNIX`) with a per-session random bearer token:
+`MCPHostBroker` runs in the trusted host process and exposes an authenticated HTTP/1.1 keep-alive JSON API on `127.0.0.1`, a Docker gateway interface, or a Unix-domain socket (`AF_UNIX`). Managed subprocesses, containers, and wrapped DeepAgents commands authenticate with a bearer token tied to the current run ID. The broker revokes it at the end of the attempt. Trusted direct clients can use the broker's session token.
 
 - `GET /v1/servers` — list connected server names
 - `GET /v1/servers/{name}/tools` — live `ToolSpec` catalog
@@ -22,6 +22,8 @@ See the [Authentication & Zero-Secret Security Guide](authentication.md) for OAu
 | :--- | :--- | :--- |
 | `SubprocessSandbox` *(default for SDK integrations)* | Separate OS process + `DEFAULT_ENV_ALLOWLIST` + attempt-scoped scratch dir + wall-clock timeout | Local dev, CI, single-tenant servers |
 | `DockerSandbox` | Hardened container (`--cap-drop=ALL`, `--read-only`, `--pids-limit`, `--user 65534:65534`, mode-`0600` `--env-file`, `--network=none` over `AF_UNIX`, forced timeout cleanup) | Production multi-step scripts needing DuckDB, PySpark, pandas, or scratch files |
+
+On Linux, the default Docker runner creates its broker socket inside a private host directory and mounts just the socket into the container as read-only. A POSIX access control list grants the container's numeric UID permission to connect, and the script uses its per-attempt broker credentials.
 | `MontySandbox` *(`mcp-code[monty]`)* | Zero-FS, zero-network Rust Python isolate (`pydantic-monty`) + sub-millisecond startup + memory/recursion caps | High-security untrusted pure-Python orchestration without Docker |
 | `InProcessSandbox` | Same process (`ContextVar` isolation + worker thread timeout) | Ultra-fast unit tests & trusted internal scripts |
 
@@ -43,6 +45,37 @@ mcp_monty = MCPCodeLangGraph.from_config(
 ```
 
 ---
+
+## Recovering after a failed script
+
+The SDK integrations use `SubprocessSandbox` and `PolicyGate.safe_default()` by default.
+A bare `ScriptRunner` uses trusted in-process execution and has no policy unless you
+configure one. The SDK prompt shows the gate's permission rules and limits separately
+from MCP tool annotations. A gate's counters span scripts until the host resets them.
+Cache hits count as calls.
+
+Check `execution.outcome`, `execution.steps` and `failed_calls` alongside `ok`.
+In collect mode, a script that finishes after a tool error can still return `ok=true`.
+`strict=True` marks runs with recorded tool failures unsuccessful. Use `.unwrap()`
+on required steps to stop the running script when a tool fails. In LangGraph command
+mode, set `retain_partial_state=True` when your recovery flow needs state updates and
+routing from a partial or failed run.
+
+A script timeout can leave a dispatched write running. The execution summary reports
+the pending call and run ID. A matching non-idempotent write is held within the same
+broker session, using the server, tool and mapped arguments to identify it. Earlier
+writes that completed before a script timeout are also held. Read-only and explicitly
+idempotent calls are exempt. After checking the remote outcome, a trusted host can
+call `runner.broker.reconcile_writes(run_id)` to release the hold. Keep the same broker
+across retries. A new broker starts a new recovery session, and operations with different
+arguments require application-level idempotency or reconciliation.
+
+The native Deep Agents wrapper applies the same hold when a command times out or is
+terminated. Its error output includes the broker's execution report and run ID when
+MCP calls were recorded. ADK native executor errors include the execution report in
+stderr, which ADK forwards to the model. Both ADK entry points accept
+`retain_partial_state=True` for recovery flows that need staged state and, for
+function tools, control flags from failed or partial runs.
 
 ## Multi-Channel Context Control (`AgentContext` & `ExecutionEnvelope`)
 
