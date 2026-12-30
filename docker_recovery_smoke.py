@@ -54,16 +54,25 @@ def check(label, **options):
             policy=PolicyGate.safe_default(),
             **options,
         ) as runner:
-            warm = runner.run("print(lab.probe().unwrap())")
+            warm = runner.run("import os\nassert os.geteuid() == 65534\nprint(lab.probe().unwrap())")
             assert warm.ok, warm.stderr
             assert warm.stdout.strip() == "fixture-ready", warm.to_llm_dict()
             print(f"{label}: container authenticated and called the read-only tool", flush=True)
+
+            result = runner.run("ctx.return_result(lab.probe().unwrap())")
+            if result.ok and result.llm_content == "fixture-ready":
+                print(f"{label}: structured result returned", flush=True)
+            else:
+                detail = result.stderr.strip().splitlines()
+                print(f"{label}: structured result probe: {detail[-1] if detail else 'missing result'}", flush=True)
 
             code = "print(lab.record().unwrap())"
             try:
                 timed = runner.run(code, timeout_seconds=8)
                 assert timed.execution["outcome"] == "timeout", timed.to_llm_dict()
                 assert timed.execution["steps"][0]["status"] == "pending", timed.to_llm_dict()
+                assert timed.execution["uncertain_writes"] == 1, timed.to_llm_dict()
+                assert timed.execution["retryable"] is False, timed.to_llm_dict()
                 assert ledger.writes == ["started"], ledger.writes
                 assert containers() == frozen, "timed-out container survived cleanup"
                 print(f"{label}: timeout captured the pending write and removed the container", flush=True)
