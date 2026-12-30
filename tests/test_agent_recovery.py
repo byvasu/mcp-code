@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from mcp_code import MCPRegistry, PolicyGate, ScriptRunner, SubprocessSandbox
-from mcp_code.adapters import MCPCodeLangGraph
+from mcp_code import InProcessSandbox, MCPRegistry, PolicyGate, ScriptRunner, SubprocessSandbox
+from mcp_code._env import ENV_RUN_ID
+from mcp_code.adapters import MCPCodeADK, MCPCodeDeepAgent, MCPCodeLangGraph
+from mcp_code.backend.bridge import ENV_BRIDGE_TOKEN
 from mcp_code.types import CallRequest, ToolResult, ToolSpec
 
 READ = "atlassian.add_numbers(a=1, b=2).unwrap()"
@@ -83,6 +87,126 @@ def test_policy_crash_is_distinct(registry: MCPRegistry, tmp_path: Path) -> None
         assert not result.ok
         assert result.execution["steps"][0]["reason"] == "policy_error"
         assert not result.execution["retryable"]
+
+
+@pytest.mark.parametrize("partial", [False, True], ids=["failure", "partial"])
+async def test_adk_recovery_feedback_and_state(
+    registry: MCPRegistry, tmp_path: Path, partial: bool
+) -> None:
+    gate = PolicyGate(deny=["atlassian.delete_*"], on_violation="fail")
+    with MCPCodeADK(registry, sandbox=InProcessSandbox(), scratch_dir=tmp_path, policy=gate) as sdk:
+        setup = "ctx.set_state('stage', 'started')\nctx.set_control('skip_summarization')\n"
+        code = setup + (
+            WRITE.removesuffix(".unwrap()") if partial else "raise ValueError('fixture')"
+        )
+        for retain in (False, True):
+            invocation = SimpleNamespace(session=SimpleNamespace(state={}))
+            executor = sdk.code_executor(retain_partial_state=retain)
+            native = executor.execute_code(invocation, SimpleNamespace(code=code))
+            assert bool(invocation.session.state) is retain
+            if partial:
+                assert not native.stderr
+                feedback = json.loads(native.stdout)
+                assert feedback["execution"]["steps"][0]["reason"] == "policy_denied"
+            else:
+                assert "ValueError: fixture" in native.stderr
+                feedback = json.loads(native.stderr.split("Execution report:\n")[1])
+            assert feedback["execution"]["outcome"] == ("partial" if partial else "failed")
+
+            tool_context = SimpleNamespace(
+                state={}, actions=SimpleNamespace(skip_summarization=False)
+            )
+            function = sdk.tools(inline_api=True, retain_partial_state=retain)[0]
+            result = await function(code=code, tool_context=tool_context)
+            assert result["execution"]["outcome"] == feedback["execution"]["outcome"]
+            assert bool(tool_context.state) is retain
+            assert tool_context.actions.skip_summarization is retain
+
+        successful = sdk.code_executor().execute_code(
+            invocation, SimpleNamespace(code="print('fixture success')")
+        )
+        assert successful.stdout == "fixture success\n"
+        assert not successful.stderr
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_native_deepagents_timeout_holds_completed_write(
+    registry: MCPRegistry, tmp_path: Path, use_async: bool
+) -> None:
+    pytest.importorskip("deepagents")
+    from deepagents.backends import LocalShellBackend
+
+    with MCPCodeDeepAgent(registry, scratch_dir=tmp_path, policy=PolicyGate.unrestricted()) as sdk:
+        inner = LocalShellBackend(root_dir=tmp_path, inherit_env=False, env=sdk.safe_shell_env())
+        shell = sdk.wrap_backend(inner)
+        script = tmp_path / "write.py"
+        script.write_text(
+            "import sys\nfrom mcp_code import connect\natlassian = connect('atlassian')\n"
+            + WRITE
+            + "\n"
+            + "sys.exit(124)\n",
+            encoding="utf-8",
+        )
+        command = f'"{sys.executable}" write.py'
+
+        async def execute() -> Any:
+            if use_async:
+                return await shell.aexecute(command, timeout=30)
+            return shell.execute(command, timeout=30)
+
+        first = await execute()
+        assert first.exit_code == 124, first.output
+        summary = json.loads(first.output.split("MCP execution report:\n")[1])
+        assert summary["steps"][0]["status"] == "completed"
+        retry = await execute()
+        assert retry.exit_code == 1, retry.output
+        assert "reconciliation_required" in retry.output
+        assert [record.ok for record in sdk.trace] == [True, False]
+        assert sdk.trace[0].run_id == summary["run_id"]
+
+        sdk.runner.broker.reconcile_writes(summary["run_id"])
+        assert (await execute()).exit_code == 124
+        assert [record.ok for record in sdk.trace] == [True, False, True]
+
+
+async def test_native_deepagents_cancellation_while_waiting_for_local_env(
+    registry: MCPRegistry, tmp_path: Path
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    attempts: list[tuple[str, str]] = []
+
+    class Backend:
+        def __init__(self) -> None:
+            self.env = {"FIXTURE": "original"}
+
+        async def aexecute(self, command: str) -> dict[str, Any]:
+            credentials = self.env[ENV_RUN_ID], self.env[ENV_BRIDGE_TOKEN]
+            attempts.append(credentials)
+            entered.set()
+            await release.wait()
+            assert (self.env[ENV_RUN_ID], self.env[ENV_BRIDGE_TOKEN]) == credentials
+            return {"exit_code": 0, "output": command}
+
+    with MCPCodeDeepAgent(registry, scratch_dir=tmp_path) as sdk:
+        backend = Backend()
+        shell = sdk.wrap_backend(backend)
+        first = asyncio.create_task(shell.aexecute("first"))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            waiting = asyncio.create_task(shell.aexecute("cancelled"))
+            await asyncio.sleep(0)
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+        finally:
+            release.set()
+            await first
+        assert await shell.aexecute("next") == {"exit_code": 0, "output": "next"}
+        assert len(attempts) == 2
+        assert attempts[0][0] != attempts[1][0]
+        assert attempts[0][1] != attempts[1][1]
+        assert backend.env == {"FIXTURE": "original"}
 
 
 @pytest.mark.parametrize("subprocess", [False, True], ids=["in-process", "subprocess"])

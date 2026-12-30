@@ -449,9 +449,11 @@ def test_deepagents_local_env_injection_and_safe_shell_env(
         root_dir: Path
         env: dict[str, str] = field(default_factory=dict)
         seen_commands: list[str] = field(default_factory=list)
+        saw_bridge_token: bool = False
 
         def execute(self, command: str, timeout: int | None = None) -> dict[str, Any]:
             self.seen_commands.append(command)
+            self.saw_bridge_token = "MCP_CODE_BRIDGE_TOKEN" in self.env
             return {"exit_code": 0, "output": "ok"}
 
     with MCPCodeDeepAgent(registry, scratch_dir=tmp_path / "da") as mcp_da:
@@ -463,7 +465,8 @@ def test_deepagents_local_env_injection_and_safe_shell_env(
         wrapped = mcp_da.wrap_backend(inner)
         wrapped.execute("python script.py")
         # Bridge token injected natively into inner.env, NEVER placed in shell command string
-        assert "MCP_CODE_BRIDGE_TOKEN" in inner.env
+        assert inner.saw_bridge_token
+        assert "MCP_CODE_BRIDGE_TOKEN" not in inner.env
         assert "MCP_CODE_BRIDGE_TOKEN" not in inner.seen_commands[0]
         assert inner.seen_commands[0] == "python script.py"
 

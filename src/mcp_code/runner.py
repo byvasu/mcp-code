@@ -245,12 +245,17 @@ class ScriptRunner:
         return self._get_or_create_broker(start_http=True)
 
     # ------------------------------------------------------------------ discovery helpers
-    def policy_prompt(self) -> str:
+    def policy_prompt(self, *, include_script_timeout: bool = True) -> str:
         policy = self._external_broker.policy if self._external_broker else self.policy
         rules = policy.describe() if policy else "No host PolicyGate configured."
+        timeout = (
+            f"The default script timeout is {self.timeout_seconds:g}s. "
+            if include_script_timeout
+            else ""
+        )
         return (
             f"{rules} Unannotated tools count as writes. "
-            f"The default script timeout is {self.timeout_seconds:g}s. "
+            f"{timeout}"
             "Use .unwrap() on required calls. Check execution.steps and failed_calls "
             "even when ok=true. "
             "Preserve completed writes. Never replay uncertain writes after a timeout. "

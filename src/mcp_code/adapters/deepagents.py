@@ -8,16 +8,22 @@ tools talk securely to host MCP servers via :class:`~mcp_code.broker.MCPHostBrok
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
+import json
 import os
 import re
 import shlex
 import sys
+import threading
+import uuid
+from collections.abc import Iterator
+from dataclasses import is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
-from mcp_code._env import build_clean_env, validate_env_key
+from mcp_code._env import ENV_RUN_ID, build_clean_env, validate_env_key
 from mcp_code.adapters.base import BaseSDKIntegration
 from mcp_code.adapters.langgraph import create_langgraph_tools
 from mcp_code.broker import MCPHostBroker
@@ -183,6 +189,7 @@ class MCPCodeSandboxBackend(_SandboxBase):
         self._shell = shell
         self._host_override = host_override
         self._extra_env = dict(extra_env) if extra_env else {}
+        self._execute_env_lock = threading.Lock()
 
     @property
     def id(self) -> str:
@@ -256,34 +263,35 @@ class MCPCodeSandboxBackend(_SandboxBase):
             as_read_result=_is_deepagents_backend(self._inner),
         )
 
-    def _inject_local_backend_env(self) -> bool:
-        """Inject bridge env directly into ``inner.env`` when wrapping a local backend.
-
-        Avoids placing ``MCP_CODE_BRIDGE_TOKEN`` inside shell command strings/argv.
-        Returns ``True`` if injected natively, ``False`` if command prefixing is needed.
-        """
+    def _local_backend_env(self) -> dict[str, str] | None:
+        """Find the local environment mapping without putting credentials on argv."""
         if self._host_override is not None:
-            return False
+            return None
         inner_env = getattr(self._inner, "env", None)
-        if not isinstance(inner_env, dict):
-            return False
-        bridge_env = self._broker.sandbox_env()
-        inner_env.update(bridge_env)
-        if self._extra_env:
-            inner_env.update(self._extra_env)
-        bin_dir = str(Path(sys.executable).parent)
-        existing_path = inner_env.get("PATH") or inner_env.get("Path") or ""
-        if bin_dir not in existing_path.split(os.pathsep):
-            inner_env["PATH"] = (
-                f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
-            )
-        return True
+        if isinstance(inner_env, dict):
+            return inner_env
+        if _is_deepagents_backend(self._inner):
+            from deepagents import backends
 
-    def _execute_env(self) -> dict[str, str]:
-        env = self._broker.sandbox_env(host_override=self._host_override)
-        if self._extra_env:
-            env.update(self._extra_env)
-        if self._host_override is None:
+            local_class = getattr(backends, "LocalShellBackend", None)
+            if isinstance(local_class, type) and isinstance(self._inner, local_class):
+                inner_env = getattr(self._inner, "_env", None)
+                if isinstance(inner_env, dict):
+                    return inner_env
+        return None
+
+    def _execute_env(self, run_id: str, local_env: dict[str, str] | None) -> dict[str, str]:
+        env = {
+            **self._extra_env,
+            **self._broker.sandbox_env(run_id=run_id, host_override=self._host_override),
+            ENV_RUN_ID: run_id,
+        }
+        if local_env is not None:
+            bin_dir = str(Path(sys.executable).parent)
+            existing = env.get("PATH") or local_env.get("PATH") or local_env.get("Path") or ""
+            if bin_dir not in existing.split(os.pathsep):
+                env["PATH"] = f"{bin_dir}{os.pathsep}{existing}" if existing else bin_dir
+        elif self._host_override is None:
             resolved = (
                 ("windows" if os.name == "nt" else "posix")
                 if self._shell == "auto"
@@ -304,7 +312,10 @@ class MCPCodeSandboxBackend(_SandboxBase):
                 return Path(val)
         return None
 
-    def _prepare_command(self, command: str) -> str:
+    @contextlib.contextmanager
+    def _prepare_command(
+        self, command: str, run_id: str, local_env: dict[str, str] | None
+    ) -> Iterator[str]:
         resolved = (
             ("windows" if os.name == "nt" else "posix") if self._shell == "auto" else self._shell
         )
@@ -313,9 +324,45 @@ class MCPCodeSandboxBackend(_SandboxBase):
             if resolved == "windows" and self._host_override is None
             else command
         )
-        if self._inject_local_backend_env():
-            return normalized
-        return _prefix_env_command(normalized, self._execute_env(), shell=self._shell)
+        env = self._execute_env(run_id, local_env)
+        if local_env is None:
+            yield _prefix_env_command(normalized, env, shell=self._shell)
+            return
+        previous = {key: local_env[key] for key in env if key in local_env}
+        local_env.update(env)
+        try:
+            yield normalized
+        finally:
+            for key in env.keys() - previous.keys():
+                local_env.pop(key, None)
+            local_env.update(previous)
+
+    def _finish_execution(self, run_id: str, result: Any) -> Any:
+        if isinstance(result, dict):
+            exit_code = result.get("exit_code")
+            timed_out = result.get("timed_out", False)
+        else:
+            exit_code = getattr(result, "exit_code", None)
+            timed_out = getattr(result, "timed_out", False)
+        timed_out = bool(timed_out or exit_code in (124, 137, 143, -9, -15))
+        summary = self._broker.finish_attempt(run_id, timeout=timed_out)
+        steps = summary["steps"]
+        if not steps or (
+            not timed_out
+            and exit_code in (0, None)
+            and all(step["status"] in ("completed", "cached", "preview") for step in steps)
+        ):
+            return result
+
+        report = "\n\nMCP execution report:\n" + json.dumps(summary, ensure_ascii=False)
+        if isinstance(result, dict):
+            key = "stderr" if "stderr" in result and "output" not in result else "output"
+            return {**result, key: str(result.get(key) or "") + report}
+        if is_dataclass(result) and not isinstance(result, type):
+            output = getattr(result, "output", None)
+            if isinstance(output, str):
+                return replace(result, output=output + report)
+        return result
 
     def execute(
         self,
@@ -324,11 +371,21 @@ class MCPCodeSandboxBackend(_SandboxBase):
         timeout: int | None = None,
         **kwargs: Any,
     ) -> Any:
-        wrapped = self._prepare_command(command)
         call_kwargs = dict(kwargs)
         if timeout is not None and self._inner_accepts_execute_timeout():
             call_kwargs["timeout"] = timeout
-        return self._inner.execute(wrapped, *args, **call_kwargs)
+        local_env = self._local_backend_env()
+        lock = self._execute_env_lock if local_env is not None else contextlib.nullcontext()
+        with lock:
+            run_id = uuid.uuid4().hex
+            self._broker.begin_attempt(run_id)
+            try:
+                with self._prepare_command(command, run_id, local_env) as wrapped:
+                    result = self._inner.execute(wrapped, *args, **call_kwargs)
+            except BaseException:
+                self._broker.finish_attempt(run_id, timeout=True)
+                raise
+            return self._finish_execution(run_id, result)
 
     async def aexecute(
         self,
@@ -337,14 +394,30 @@ class MCPCodeSandboxBackend(_SandboxBase):
         timeout: int | None = None,
         **kwargs: Any,
     ) -> Any:
-        wrapped = self._prepare_command(command)
         inner_aexecute = getattr(self._inner, "aexecute", None)
-        if inner_aexecute is not None:
-            call_kwargs = dict(kwargs)
-            if timeout is not None and _callable_accepts_kwarg(inner_aexecute, "timeout"):
-                call_kwargs["timeout"] = timeout
-            return await inner_aexecute(wrapped, *args, **call_kwargs)
-        return await asyncio.to_thread(self.execute, command, *args, timeout=timeout, **kwargs)
+        if inner_aexecute is None:
+            return await asyncio.to_thread(self.execute, command, *args, timeout=timeout, **kwargs)
+        call_kwargs = dict(kwargs)
+        if timeout is not None and _callable_accepts_kwarg(inner_aexecute, "timeout"):
+            call_kwargs["timeout"] = timeout
+        local_env = self._local_backend_env()
+        if local_env is not None:
+            # Share the sync lock without occupying the threads that run shell commands.
+            while not self._execute_env_lock.acquire(blocking=False):  # noqa: ASYNC110
+                await asyncio.sleep(0.02)
+        try:
+            run_id = uuid.uuid4().hex
+            self._broker.begin_attempt(run_id)
+            try:
+                with self._prepare_command(command, run_id, local_env) as wrapped:
+                    result = await inner_aexecute(wrapped, *args, **call_kwargs)
+            except BaseException:
+                self._broker.finish_attempt(run_id, timeout=True)
+                raise
+            return self._finish_execution(run_id, result)
+        finally:
+            if local_env is not None:
+                self._execute_env_lock.release()
 
     def ls(self, path: str) -> Any:
         return self._inner.ls(path)
@@ -581,6 +654,8 @@ class MCPCodeDeepAgent(BaseSDKIntegration):
             "call `server = connect('<server_name>')`, and run `python run_mcp.py` via `execute`.\n"
             f"(Full reference: `{self.backend_wrapper_cls.virtual_api_path}`; "
             f"search tools via `{self.backend_wrapper_cls.virtual_search_prefix}?q=<keywords>`.)"
+            "\nThe backend sets the default command timeout. "
+            f"{self.runner.policy_prompt(include_script_timeout=False)}"
         )
         prefix = f"{base_prompt.strip()}\n\n" if base_prompt.strip() else ""
         ext_docs = [doc.strip() for ext in self.runner.extensions if (doc := ext.prompt_docs())]

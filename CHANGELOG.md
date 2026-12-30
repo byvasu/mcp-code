@@ -13,6 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
   outcomes, remaining budgets and recovery guidance alongside existing result fields (#52).
 - The host broker holds matching writes with uncertain outcomes until reconciliation.
   LangGraph command tools apply state and routing only after a completed run by default (#52).
+- Native Deep Agents shell commands use broker-scoped recovery credentials. ADK native
+  errors include an execution report, and both ADK modes apply staged state only after
+  completed runs by default (#52).
 
 ## [1.0.0] - 2026-12-21
 

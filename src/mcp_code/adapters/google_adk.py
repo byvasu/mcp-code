@@ -9,6 +9,7 @@ Provides :class:`MCPCodeADK` with both:
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any
 
 from mcp_code._env import resolve_contained_path
 from mcp_code.adapters.base import BaseSDKIntegration
+from mcp_code.envelope import ExecutionEnvelope
 from mcp_code.runner import ScriptRunner
 
 __all__ = ["MCPCodeADK", "create_adk_tools"]
@@ -53,6 +55,10 @@ def _safe_read_artifact_bytes(
         return None
 
 
+def _can_apply_state(env: ExecutionEnvelope, retain_partial_state: bool) -> bool:
+    return retain_partial_state or (env.ok and env.execution.get("outcome") != "partial")
+
+
 class MCPCodeADK(BaseSDKIntegration):
     """Google ADK integration providing a ``BaseCodeExecutor`` and function tools."""
 
@@ -78,6 +84,7 @@ class MCPCodeADK(BaseSDKIntegration):
         *,
         inline_api: bool | None = None,
         max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
+        retain_partial_state: bool = False,
     ) -> list[Callable[..., Any]]:
         """Return ADK-compatible async tool functions backed by this integration."""
         effective_inline, single_tool = self._resolve_tool_mode(inline_api)
@@ -86,9 +93,15 @@ class MCPCodeADK(BaseSDKIntegration):
             inline_api=effective_inline,
             single_tool=single_tool,
             max_artifact_bytes=max_artifact_bytes,
+            retain_partial_state=retain_partial_state,
         )
 
-    def code_executor(self, *, max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES) -> Any:
+    def code_executor(
+        self,
+        *,
+        max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
+        retain_partial_state: bool = False,
+    ) -> Any:
         """Return a Google ADK ``BaseCodeExecutor`` subclass wired to ``self.runner``."""
         runner = self.runner
 
@@ -98,11 +111,23 @@ class MCPCodeADK(BaseSDKIntegration):
 
             session = getattr(invocation_context, "session", None)
             state = getattr(session, "state", None)
-            if state is not None and env.state_updates:
+            if (
+                state is not None
+                and env.state_updates
+                and _can_apply_state(env, retain_partial_state)
+            ):
                 state.update(env.state_updates)
 
-            stdout = env.to_llm_text() if env.llm_content is not None else env.stdout
+            partial = env.execution.get("outcome") == "partial"
+            stdout = env.to_llm_text() if env.llm_content is not None or partial else env.stdout
             stderr = env.stderr
+            if not env.ok or (partial and stderr):
+                # ADK forwards stderr alone to the model when it is nonempty.
+                report = env.to_llm_dict()
+                report.pop("stderr", None)
+                stderr = (
+                    f"{stderr.rstrip()}\n\nExecution report:\n{json.dumps(report, default=str)}"
+                )
 
             try:
                 from google.adk.code_executors.code_execution_utils import (
@@ -156,6 +181,7 @@ def create_adk_tools(
     inline_api: bool = False,
     single_tool: bool = False,
     max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
+    retain_partial_state: bool = False,
 ) -> list[Callable[..., Any]]:
     """Return Google ADK-compatible tool functions backed by ``runner``."""
 
@@ -208,17 +234,18 @@ def create_adk_tools(
                     version = await save_artifact(filename=art.name, artifact=part)
                     saved_artifacts.append({"name": art.name, "version": version, "path": art.path})
 
-            state = getattr(tool_context, "state", None)
-            if state is not None and env.state_updates:
-                state.update(env.state_updates)
+            if _can_apply_state(env, retain_partial_state):
+                state = getattr(tool_context, "state", None)
+                if state is not None and env.state_updates:
+                    state.update(env.state_updates)
 
-            actions = getattr(tool_context, "actions", None)
-            if (
-                actions is not None
-                and env.control is not None
-                and env.control.type == "skip_summarization"
-            ):
-                actions.skip_summarization = True
+                actions = getattr(tool_context, "actions", None)
+                if (
+                    actions is not None
+                    and env.control is not None
+                    and env.control.type == "skip_summarization"
+                ):
+                    actions.skip_summarization = True
 
         out = env.to_llm_dict()
         if saved_artifacts:

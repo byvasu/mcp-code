@@ -68,6 +68,13 @@ call `runner.broker.reconcile_writes(run_id)` to release the hold. Keep the same
 across retries. A new broker starts a new recovery session, and operations with different
 arguments require application-level idempotency or reconciliation.
 
+The native Deep Agents wrapper applies the same hold when a command times out or is
+terminated. Its error output includes the broker's execution report and run ID when
+MCP calls were recorded. ADK native executor errors include the execution report in
+stderr, which ADK forwards to the model. Both ADK entry points accept
+`retain_partial_state=True` for recovery flows that need staged state and, for
+function tools, control flags from failed or partial runs.
+
 ## Multi-Channel Context Control (`AgentContext` & `ExecutionEnvelope`)
 
 
