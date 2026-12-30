@@ -32,7 +32,7 @@ flowchart LR
 | `CacheMiddleware` | `.use(CacheMiddleware(...))` | **Enabled** (`cache=True`) | Session-scoped LRU + TTL cache for read-only calls; invalidates on writes |
 | `PolicyGate` | `.with_policy(gate)` | **Enabled** (`safe_default()`) | Enforces call/write caps, allow/deny lists, and blocks destructive tools |
 | `Trace` | `.with_trace(trace)` | **Enabled** (`adapter.trace`) | Records every call's arguments, duration, outcome, and blocked policy attempts |
-| `Retry` | `.retry(attempts=3, backoff=0.5)` | Opt-in | Retries failed tool calls with exponential backoff |
+| `Retry` | `.retry(attempts=3, backoff=0.5)` | Opt-in | Retries failed tool calls with exponential backoff and stops on policy denials |
 | `FileSink` | `.save_to_file(path, format=..., append=...)` | Opt-in | Streams successful results to disk as JSON, JSONL, text, or custom formats (`"parquet"` via `DuckDBExtension` or `register_file_writer`) |
 | `SpillMiddleware` | `extra_middlewares=[SpillMiddleware(...)]` | Enabled with `DuckDBExtension` | Spills oversized MCP responses on the host to `LocalJsonlSpillStore`, `ParquetSpillStore`, or `RemoteStageSpillStore` before crossing the bridge |
 | `Transform` | `.transform(fn)` | Opt-in | Post-processes `result.data` with a sync or async function |
@@ -96,7 +96,12 @@ mcp_realtime = MCPCodeLangGraph.from_config("mcp.json", cache=False)
 
 ## Retry Transient Errors (`Retry`) & Transform Data (`Transform`)
 
-Chain `.retry()` and `.transform()` directly on any `Connector` or `ToolCaller`. `Retry` retries failed calls (`result.ok is False`) with exponential backoff and records `result.meta["attempt"]`. `Transform` accepts either a sync or async callable.
+Chain `.retry()` and `.transform()` directly on any `Connector` or `ToolCaller`.
+`Retry` retries failed results with exponential backoff and records
+`result.meta["attempt"]`. A failed result marked as a policy denial ends the retry
+loop. A raised `PolicyViolation` propagates to the caller. For a write with an
+uncertain outcome, [reconcile it in the host](context-and-sandboxes.md#recovering-after-a-failed-script)
+before attempting the write again. `Transform` accepts either a sync or async callable.
 
 ```python
 quote = (

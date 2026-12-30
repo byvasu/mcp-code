@@ -26,7 +26,8 @@ agent = create_agent(
 - **Automatic API deduplication:** Calling both `mcp_lg.tools()` and `mcp_lg.system_prompt(...)` in **either order** automatically embeds the rendered Python API block once (no duplicate tokens).
 - **Auto-progressive BM25 tool search (`DEFAULT_INLINE_THRESHOLD = 30`):** When total connected tools exceed 30 (or when you pass `inline_api=False`), `MCPCodeLangGraph`, `MCPCodeADK`, and `MCPCodeCrewAI` automatically switch to progressive discovery exposing `search_mcp_tools(query, server=None, top_k=10)` (BM25 + `regex:`), `list_mcp_connectors`, paginated `inspect_mcp_connector`, and `run_mcp_code`. Override with `inline_threshold=None` to always inline.
 - `return_command=False` *(default)*: uses `response_format="content_and_artifact"` so `ToolMessage.content` stays tiny while `ToolMessage.artifact` holds off-context files and the execution trace.
-- `return_command=True`: returns a LangGraph `Command(update=..., goto=...)`, automatically routing `ctx.set_control("approval_required", ...)` to your `approval_node`. Arbitrary `control.goto` targets are disabled by default unless explicitly allowlisted via `allowed_goto_nodes={...}`, and reserved keys (`"messages"`) cannot be overwritten by sandboxed scripts (use `allowed_state_keys={...}` to restrict state writes further).
+- `return_command=True` returns a LangGraph `Command`. On completed runs, it applies allowed state updates and routes `ctx.set_control("approval_required", ...)` to `approval_node`. Use `allowed_goto_nodes` to authorize other targets and `allowed_state_keys` to restrict state writes. The adapter reserves the `messages` key.
+- Failed runs set `ToolMessage.status="error"`. In command mode, failed and partial runs return only the tool message by default. Use `mcp_lg.tools(return_command=True, retain_partial_state=True)` when the graph deliberately consumes staged state or routing from those runs.
 
 ---
 
@@ -51,6 +52,8 @@ agent = create_deep_agent(
 
 - `MCPCodeSandboxBackend` dynamically subclasses `deepagents.backends.protocol.SandboxBackendProtocol` (when `deepagents` is installed) and delegates all sync + async protocol methods (`ls`, `read`, `write`, `edit`, `delete`, `grep`, `glob`, `execute`, `upload_files`, `download_files`, `id`).
 - DeepAgents uses its native `write_file` + `execute` tools; `from mcp_code import connect` inside the sandbox transparently calls your host MCP servers.
+- Each wrapped shell command receives its own broker credentials. If a command times out with a write in flight, its MCP execution report includes the run ID. Matching writes stay on hold until the host reconciles them. See [recovering after a failed script](context-and-sandboxes.md#recovering-after-a-failed-script).
+- `LocalShellBackend` executes commands on the host with the current user's filesystem and network permissions. A filtered environment limits which environment variables reach the shell.
 - Reading `/mcp/API.py` returns a paginated `ReadResult` containing the live rendered Python classes on demand; reading `/mcp/search?q=<keywords>` searches large catalogs via BM25 without dumping all signatures into context.
 - `safe_shell_env()`, `wrap_backend()`, and `system_prompt()` automatically propagate `RuntimeExtension` environment variables and prompt docs (e.g. `DuckDBExtension`, `SparkExtension`).
 - **Windows `virtual_mode` normalization:** On Windows local shells, commands referencing virtual workspace paths like `python /script.py` are automatically rewritten to `python script.py` when `<root_dir>/script.py` exists, while CLI flags (`/c`, `/s`) and URLs remain untouched.
@@ -84,10 +87,22 @@ Plug directly into `LlmAgent`'s native `BaseCodeExecutor` **or** use ADK functio
         name="ops_agent",
         model="gemini-2.5-flash",
         tools=mcp_adk.tools(inline_api=True),
+        instruction=mcp_adk.instruction("Triage Sprint 14 blockers."),
     )
     ```
 
-Both modes automatically sync `ctx.set_state(...)` into ADK's `session.state` and register artifacts with ADK's artifact system.
+ADK function tools return the execution envelope and apply staged state and control flags
+on completed runs. A failed or partial run leaves staged state and `skip_summarization`
+withheld by default, so the function result can reach the next model turn. The native
+executor includes the structured recovery report in stderr for failed runs. ADK forwards
+that output to the next model request.
+
+Use `mcp_adk.tools(retain_partial_state=True)` or
+`mcp_adk.code_executor(retain_partial_state=True)` for workflows that intentionally use
+staged state from failed or partial runs. The native executor applies eligible state
+updates to the invocation's session object. Use ADK function tools when your workflow
+needs persisted ADK session deltas across invocations. Both modes can publish registered
+artifacts through ADK.
 
 ---
 

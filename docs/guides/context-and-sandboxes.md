@@ -4,7 +4,7 @@
 
 When an AI agent executes Python in a subprocess, container, or isolate, **never place MCP API keys or `mcp.json` inside the sandbox**.
 
-Instead, `MCPHostBroker` runs in your trusted host process and exposes an authenticated HTTP/1.1 keep-alive JSON API bound to `127.0.0.1`, a Docker gateway interface, or a Unix-domain socket (`AF_UNIX`) with a per-session random bearer token:
+`MCPHostBroker` runs in the trusted host process and exposes an authenticated HTTP/1.1 keep-alive JSON API on `127.0.0.1`, a Docker gateway interface, or a Unix-domain socket (`AF_UNIX`). Managed subprocesses, containers, and wrapped DeepAgents commands authenticate with a bearer token tied to the current run ID. The broker revokes it at the end of the attempt. Trusted direct clients can use the broker's session token.
 
 - `GET /v1/servers` — list connected server names
 - `GET /v1/servers/{name}/tools` — live `ToolSpec` catalog
@@ -76,7 +76,6 @@ stderr, which ADK forwards to the model. Both ADK entry points accept
 function tools, control flags from failed or partial runs.
 
 ## Multi-Channel Context Control (`AgentContext` & `ExecutionEnvelope`)
-
 
 Modern agent SDKs (LangGraph, DeepAgents, Google ADK) separate **small LLM-facing working memory** from **heavy off-context files**, **remote data handles**, and **cross-turn state**. `AgentContext` exposes all four channels directly inside the agent's script:
 
