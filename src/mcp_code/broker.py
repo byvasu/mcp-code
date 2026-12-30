@@ -28,6 +28,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from mcp_code._json import dumps_bytes, loads_bytes
+from mcp_code._recovery import Attempt, Recovery
 from mcp_code.backend.bridge import ENV_BRIDGE_TOKEN, ENV_BRIDGE_URL, HEADER_RUN_ID
 from mcp_code.errors import ConfigError, MCPCodeError, PolicyViolation
 from mcp_code.middleware import CacheMiddleware, CallNext, Middleware, PolicyGate, Trace
@@ -135,6 +136,8 @@ class MCPHostBroker:
         )
         self._extra_middlewares = tuple(middlewares)
         self.trace = Trace()
+        self._recovery = Recovery()
+        self._attempts: dict[str, tuple[str, Attempt]] = {}
         self.token = token or secrets.token_urlsafe(32)
         self.max_body_bytes = max(1024, max_body_bytes)
         self._server: socketserver.BaseServer | None = None
@@ -167,6 +170,7 @@ class MCPHostBroker:
     def sandbox_env(
         self,
         *,
+        run_id: str = "",
         host_override: str | None = None,
         unix_socket_override: str | None = None,
     ) -> dict[str, str]:
@@ -179,16 +183,36 @@ class MCPHostBroker:
             base_url = f"http://{host_override}:{self.port}"
         else:
             base_url = self.url
+        active = self._attempts.get(run_id)
         return {
             ENV_BRIDGE_URL: base_url,
-            ENV_BRIDGE_TOKEN: self.token,
+            ENV_BRIDGE_TOKEN: active[0] if active else self.token,
         }
+
+    def begin_attempt(self, run_id: str) -> Attempt:
+        inner: tuple[Middleware, ...] = self._extra_middlewares
+        if self.cache is not None:
+            inner = (self.cache, *inner)
+        attempt = Attempt(self._recovery, run_id, self.policy, inner)
+        self._attempts[run_id] = (secrets.token_urlsafe(32), attempt)
+        return attempt
+
+    def finish_attempt(self, run_id: str, *, timeout: bool) -> dict[str, Any]:
+        _, attempt = self._attempts.pop(run_id)
+        return attempt.finish(timeout)
+
+    def reconcile_writes(self, run_id: str) -> None:
+        """Permit repeats after the host has verified the remote outcome of this run."""
+        self._recovery.reconcile(run_id)
 
     def _middlewares_for_call(self, *, run_id: str | None = None) -> tuple[Middleware, ...]:
         mws: list[Middleware] = []
         if run_id:
             mws.append(_TagRunIdMiddleware(run_id))
         mws.append(self.trace)
+        active = self._attempts.get(run_id) if run_id else None
+        if active is not None:
+            return (*mws, active[1])
         if self.policy is not None:
             mws.append(self.policy)
         if self.cache is not None:
@@ -217,6 +241,11 @@ class MCPHostBroker:
 
             def _authorized(self) -> bool:
                 auth = self.headers.get("Authorization", "")
+                self.attempt: Attempt | None = None
+                active = broker._attempts.get(self.headers.get(HEADER_RUN_ID, ""))
+                if active and hmac.compare_digest(auth, f"Bearer {active[0]}"):
+                    self.attempt = active[1]
+                    return True
                 expected = f"Bearer {broker.token}"
                 return hmac.compare_digest(auth, expected)
 
@@ -318,9 +347,15 @@ class MCPHostBroker:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing 'tool'"})
                         return
                     try:
-                        conn = broker.registry.connector(server_name).use(
-                            *broker._middlewares_for_call(run_id=run_id)
-                        )
+                        if self.attempt is not None:
+                            middlewares: tuple[Middleware, ...] = (
+                                _TagRunIdMiddleware(self.attempt.run_id),
+                                broker.trace,
+                                self.attempt,
+                            )
+                        else:
+                            middlewares = broker._middlewares_for_call(run_id=run_id)
+                        conn = broker.registry.connector(server_name).use(*middlewares)
                         res = conn.call(tool_name, arguments)
                     except PolicyViolation as exc:
                         self._send_json(

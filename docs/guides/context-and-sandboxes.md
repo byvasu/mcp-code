@@ -44,7 +44,32 @@ mcp_monty = MCPCodeLangGraph.from_config(
 
 ---
 
+## Recovering after a failed script
+
+The SDK integrations use `SubprocessSandbox` and `PolicyGate.safe_default()` by default.
+A bare `ScriptRunner` uses trusted in-process execution and has no policy unless you
+configure one. The SDK prompt shows the gate's permission rules and limits separately
+from MCP tool annotations. A gate's counters span scripts until the host resets them.
+Cache hits count as calls.
+
+Check `execution.outcome`, `execution.steps` and `failed_calls` alongside `ok`.
+In collect mode, a script that finishes after a tool error can still return `ok=true`.
+`strict=True` marks runs with recorded tool failures unsuccessful. Use `.unwrap()`
+on required steps to stop the running script when a tool fails. In LangGraph command
+mode, set `retain_partial_state=True` when your recovery flow needs state updates and
+routing from a partial or failed run.
+
+A script timeout can leave a dispatched write running. The execution summary reports
+the pending call and run ID. A matching non-idempotent write is held within the same
+broker session, using the server, tool and mapped arguments to identify it. Earlier
+writes that completed before a script timeout are also held. Read-only and explicitly
+idempotent calls are exempt. After checking the remote outcome, a trusted host can
+call `runner.broker.reconcile_writes(run_id)` to release the hold. Keep the same broker
+across retries. A new broker starts a new recovery session, and operations with different
+arguments require application-level idempotency or reconciliation.
+
 ## Multi-Channel Context Control (`AgentContext` & `ExecutionEnvelope`)
+
 
 Modern agent SDKs (LangGraph, DeepAgents, Google ADK) separate **small LLM-facing working memory** from **heavy off-context files**, **remote data handles**, and **cross-turn state**. `AgentContext` exposes all four channels directly inside the agent's script:
 

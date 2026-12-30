@@ -176,7 +176,7 @@ class _BridgeConnectionPool:
                     conn.close()
                 last_exc = exc
                 # Retry once seamlessly when a pooled keep-alive connection was closed by peer
-                if attempt == 0 and reused:
+                if attempt == 0 and reused and method == "GET":
                     continue
                 raise ServerConnectionError(
                     f"Could not reach MCPHostBroker at {self.base_url}: {exc}"

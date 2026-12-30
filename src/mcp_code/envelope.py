@@ -114,10 +114,13 @@ class ExecutionEnvelope:
     stdout: str = ""
     stderr: str = ""
     ok: bool = True
+    execution: dict[str, Any] = field(default_factory=dict)
 
     def to_llm_dict(self) -> dict[str, Any]:
         """Compact dict safe to place inside a ``ToolMessage.content``."""
         payload: dict[str, Any] = {"ok": self.ok}
+        if self.execution:
+            payload["execution"] = self.execution
         if self.llm_content is not None:
             payload["result"] = self.llm_content
         if self.artifacts:
@@ -288,6 +291,7 @@ class ContextBudgetGuard:
             stdout=stdout,
             stderr=stderr,
             ok=envelope.ok,
+            execution=dict(envelope.execution),
         )
 
     def _evict(self, filename: str, text: str) -> Path:
