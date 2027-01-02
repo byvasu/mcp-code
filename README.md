@@ -514,3 +514,5 @@ Full documentation at **[https://byvasu.github.io/mcp-code/](https://byvasu.gith
 - **Security Policy:** Report vulnerabilities privately via [SECURITY.md](https://github.com/byvasu/mcp-code/blob/main/SECURITY.md) or [GitHub Security Advisories](https://github.com/byvasu/mcp-code/security/advisories/new).
 - **Contribute:** See [CONTRIBUTING.md](https://github.com/byvasu/mcp-code/blob/main/CONTRIBUTING.md) (`uv sync --all-groups && uv run ruff check . && uv run mypy && uv run pytest`).
 - **License:** [MIT](https://github.com/byvasu/mcp-code/blob/main/LICENSE).
+
+Copyright © 2026–2027 VasuTech01. Licensed under the MIT License.
