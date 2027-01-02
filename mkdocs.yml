@@ -1,4 +1,5 @@
 site_name: mcp-code
+copyright: Copyright &copy; 2026–2027 VasuTech01
 site_description: Turn any MCP server into a typed, sandboxed Python coding interface with host-side authentication, pluggable sandboxes, native agent SDK adapters, and tiered DuckDB & Spark Connect extensions.
 site_url: https://byvasu.github.io/mcp-code/
 repo_url: https://github.com/byvasu/mcp-code
